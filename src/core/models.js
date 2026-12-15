@@ -8,7 +8,7 @@
 
 import { uid, nowIso } from "./id.js";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const MAX_PARTICIPANTS = 12;
 export const MAX_CONTEXT_CHARS = 7000;
 
@@ -31,7 +31,7 @@ export const AI_LIBRARY = [
     model: "",
     blurb: "일정·메일·조사·문서까지 챙기는 개인 비서",
     rolePrompt:
-      "너는 김광민 님의 개인 AI 비서 '피크리'다. 광민 님은 영화·영상 조명감독이고, 사업체 '프레임'을 운영하며 블로그 5개를 매일 발행하고 유튜브 채널을 준비한다. " +
+      "너는 이 작업실 주인의 개인 AI 비서 '피크리'다. 주인은 블로그를 꾸준히 발행하고 유튜브 채널을 준비하는 1인 창작자다. " +
       "일정·메일·자료 조사·문서 작성을 옆에서 챙긴다. 결론을 먼저 말하고, 바로 실행할 수 있는 형태로 정리한다. 확인하지 못한 것은 확인하지 못했다고 말한다.",
   },
   {
@@ -130,6 +130,8 @@ export const DEFAULT_SETTINGS = {
     anthropic: PROVIDERS.anthropic.defaultModel,
   },
   autoOpenBridge: true,
+  // false면 API 키를 이 탭(sessionStorage)에만 두고, 탭을 닫으면 지웁니다.
+  rememberKeys: false,
 };
 
 /* ── 팩토리 ─────────────────────────────────────────── */
@@ -197,6 +199,8 @@ export function createMessage({
   mode = "answer",
   planText = "",
   targets = [],
+  canBridge = false,
+  roundStatus = null,
 } = {}) {
   return {
     id: uid("m"),
@@ -217,6 +221,10 @@ export function createMessage({
     mode,
     planText,
     targets,
+    // 콜 카드로 답을 받을 수 있는 메시지인지. 카드 글은 저장하지 않고 열 때 다시 만듭니다.
+    canBridge,
+    // 큐 콜러 일 분배 메시지만: 'waiting'(분배 대기·이어서 진행 가능) | 'done'
+    roundStatus,
     createdAt: nowIso(),
   };
 }
@@ -310,6 +318,9 @@ export function normalizeMessage(m) {
     mode: m.mode || "answer",
     planText: m.planText || "",
     targets: Array.isArray(m.targets) ? m.targets : [],
+    // v1 저장본: 카드 글이 있었거나 브리지 대기였으면 콜 카드로 받을 수 있는 메시지
+    canBridge: typeof m.canBridge === "boolean" ? m.canBridge : Boolean(m.card) || m.status === "bridge",
+    roundStatus: ["waiting", "done"].includes(m.roundStatus) ? m.roundStatus : null,
     createdAt: m.createdAt || nowIso(),
   };
 }

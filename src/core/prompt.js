@@ -44,8 +44,14 @@ export function buildSystemPrompt(participant, room) {
  * 지금까지 대화를 글자 수 안에서 잘라 옵니다.
  * @returns {string}
  */
-export function buildTranscript(room, { maxChars = 7000, excludeIds = [] } = {}) {
-  const usable = (room.messages || []).filter(
+export function buildTranscript(room, { maxChars = 7000, excludeIds = [], beforeId = null } = {}) {
+  let source = room.messages || [];
+  // beforeId: 그 메시지보다 앞선 대화만 씁니다(콜 카드를 나중에 다시 만들 때 그 시점의 대화를 재현).
+  if (beforeId) {
+    const cut = source.findIndex((m) => m.id === beforeId);
+    if (cut >= 0) source = source.slice(0, cut);
+  }
+  const usable = source.filter(
     (m) =>
       m.kind !== "system" &&
       m.status === "sent" &&

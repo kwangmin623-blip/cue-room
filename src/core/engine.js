@@ -40,9 +40,17 @@ export function resolveRoute(participant, settings) {
   return { mode: "api", providerId, key, model: model || meta.defaultModel };
 }
 
-export function preparePrompts({ room, participant, request, mode = "answer", planText = "", targets = [] }) {
+export function preparePrompts({
+  room,
+  participant,
+  request,
+  mode = "answer",
+  planText = "",
+  targets = [],
+  beforeId = null,
+}) {
   const system = buildSystemPrompt(participant, room);
-  const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS });
+  const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS, beforeId });
   const user = buildUserPrompt({ mode, request, transcript, planText, targets });
   const card = buildCallCard({ participant, system, user, mode });
   return { system, user, card };
@@ -88,6 +96,26 @@ export async function callAI({
 }
 
 /**
+ * 저장된 메시지의 콜 카드를 다시 만듭니다.
+ * 카드 글은 저장하지 않으므로(용량), 그 메시지를 만들 때 쓴 요청·모드·분배와
+ * 그 메시지 앞까지의 대화로 같은 카드를 재현합니다. 요청 정보가 없는 옛 메시지는 저장된 카드를 씁니다.
+ */
+export function cardForMessage(room, message, participant) {
+  if (!message) return "";
+  if (!message.request && message.card) return message.card;
+  if (!participant) return message.card || "";
+  return preparePrompts({
+    room,
+    participant,
+    request: message.request || "(요청 없음)",
+    mode: message.mode || "answer",
+    planText: message.planText || "",
+    targets: message.targets || [],
+    beforeId: message.id,
+  }).card;
+}
+
+/**
  * 실행기. 대화에 메시지를 추가하고 상태를 바꿉니다.
  */
 export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
@@ -129,14 +157,20 @@ export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
         provider: result.provider,
         error: null,
         card: null,
+        canBridge: false,
       });
     } catch (err) {
       if (err instanceof BridgeNeeded) {
-        patch({ status: "bridge", error: err.message, card: err.prompt });
+        patch({ status: "bridge", error: err.message, card: err.prompt, canBridge: true });
       } else if (err?.name === "AbortError") {
-        patch({ status: "error", error: "멈췄습니다.", card: err.card || null });
+        patch({ status: "error", error: "멈췄습니다.", card: err.card || null, canBridge: Boolean(err.card) });
       } else {
-        patch({ status: "error", error: err?.message || "알 수 없는 오류", card: err?.card || null });
+        patch({
+          status: "error",
+          error: err?.message || "알 수 없는 오류",
+          card: err?.card || null,
+          canBridge: Boolean(err?.card),
+        });
       }
     }
     return message;

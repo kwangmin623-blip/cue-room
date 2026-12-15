@@ -176,6 +176,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .me-text { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
 .me-text strong { font-size: 14px; }
 .me-text span { font-size: 11.5px; color: var(--muted); }
+.me-text span.is-warn { color: var(--danger); font-weight: 600; }
 
 /* ── 무대(대화) ───────────────────────────────────── */
 .stage {
@@ -348,6 +349,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .msg-card p { font-size: 13px; color: var(--text-dim); }
 .msg-card .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.msg-round { margin-top: 8px; }
 .msg-error { color: var(--danger); font-size: 13px; }
 .msg-note {
   font-size: 11.5px; color: var(--muted); margin-top: 6px;

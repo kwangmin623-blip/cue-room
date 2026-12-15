@@ -21,8 +21,19 @@ import {
 import { parseMentions, stripMentions } from "../src/core/mentions.js";
 import { buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
 import { roomToMarkdown, roomToPlainText } from "../src/core/export.js";
-import { emptyState, normalizeState } from "../src/core/repository.js";
-import { resolveRoute, callAI, createRunner } from "../src/core/engine.js";
+import {
+  KEYS_KEY,
+  RUNNING_KEY,
+  STORAGE_KEY,
+  createLocalRepository,
+  emptyState,
+  memoryStorage,
+  mergeStates,
+  normalizeState,
+  otherTabRunning,
+  serializeState,
+} from "../src/core/repository.js";
+import { resolveRoute, callAI, cardForMessage, createRunner } from "../src/core/engine.js";
 import { mdToHtml } from "../src/ui/markdown.js";
 import * as gemini from "../src/providers/gemini.js";
 import * as openai from "../src/providers/openai.js";
@@ -472,6 +483,168 @@ export async function runSelftest() {
     } finally {
       globalThis.fetch = prev;
     }
+  });
+
+  /* ── 10. 저장 안전 ─────────────────────────────── */
+  describe("10. 키 보관·내보내기·여러 탭");
+
+  await test("기본 AI 역할에 실명·직업·사업체명이 없다", () => {
+    const all = AI_LIBRARY.map((a) => a.rolePrompt).join("\n");
+    for (const word of ["김광민", "조명감독", "프레임"]) assert.ok(!all.includes(word), `${word}가 남아 있음`);
+  });
+
+  await test("저장·내보내기 사본은 기본으로 키와 카드 글을 뺀다", () => {
+    const s = emptyState();
+    s.settings.keys.openai = "sk-secret";
+    const r = createRoom({ presetKey: "blog" });
+    r.messages.push(createMessage({ roomId: r.id, kind: "ai", status: "bridge", card: "긴 카드", canBridge: true }));
+    s.rooms.push(r);
+    const out = serializeState(s);
+    assert.ok(!JSON.stringify(out).includes("sk-secret"), "키가 빠져야 합니다");
+    assert.ok(!JSON.stringify(out).includes("긴 카드"), "카드 글이 빠져야 합니다");
+    assert.equal(out.rooms[0].messages.at(-1).canBridge, true);
+    assert.equal(serializeState(s, { includeKeys: true }).settings.keys.openai, "sk-secret");
+    assert.equal(s.rooms[0].messages.at(-1).card, "긴 카드", "원본은 건드리지 않습니다");
+  });
+
+  await test("키는 기본으로 sessionStorage, '기억하기'를 켜면 localStorage", () => {
+    const local = memoryStorage();
+    const session = memoryStorage();
+    const repo = createLocalRepository(local, session);
+    const s = emptyState();
+    s.rooms.push(createRoom({ presetKey: "blog" }));
+    s.settings.keys.gemini = "AIza-1";
+    assert.ok(repo.save(s));
+    assert.ok(!local.getItem(STORAGE_KEY).includes("AIza-1"), "본문에 키가 없어야 합니다");
+    assert.equal(local.getItem(KEYS_KEY), null);
+    assert.match(session.getItem(KEYS_KEY), /AIza-1/);
+    assert.equal(repo.load().settings.keys.gemini, "AIza-1");
+
+    s.settings.rememberKeys = true;
+    repo.save(s);
+    assert.match(local.getItem(KEYS_KEY), /AIza-1/);
+    assert.equal(session.getItem(KEYS_KEY), null);
+    // 탭을 닫은 뒤(새 sessionStorage)에도 남는다
+    assert.equal(createLocalRepository(local, memoryStorage()).load().settings.keys.gemini, "AIza-1");
+  });
+
+  await test("옛(v1) 저장본의 키는 '기억하기'로 옮겨 계속 동작한다", () => {
+    const local = memoryStorage();
+    const r = createRoom({ presetKey: "blog" });
+    local.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ schemaVersion: 1, currentRoomId: r.id, rooms: [r], settings: { keys: { anthropic: "sk-ant-old" } } })
+    );
+    const repo = createLocalRepository(local, memoryStorage());
+    const s = repo.load();
+    assert.equal(repo.migratedKeys, true);
+    assert.equal(s.settings.rememberKeys, true);
+    assert.equal(s.settings.keys.anthropic, "sk-ant-old");
+    repo.save(s);
+    assert.ok(!local.getItem(STORAGE_KEY).includes("sk-ant-old"), "저장 후 본문에서는 빠집니다");
+    const again = createLocalRepository(local, memoryStorage());
+    assert.equal(again.load().settings.keys.anthropic, "sk-ant-old");
+    assert.equal(again.migratedKeys, false);
+  });
+
+  await test("저장 공간이 차면 save는 false", () => {
+    const full = { getItem: () => null, setItem: () => { throw new Error("QuotaExceededError"); }, removeItem: () => {} };
+    const repo = createLocalRepository(full, memoryStorage());
+    const prev = console.warn;
+    console.warn = () => {};
+    try {
+      assert.equal(repo.save(emptyState()), false);
+    } finally {
+      console.warn = prev;
+    }
+  });
+
+  await test("가져오기 전 백업을 남기고 다시 읽는다(키 제외)", () => {
+    const local = memoryStorage();
+    const repo = createLocalRepository(local, memoryStorage());
+    const s = emptyState();
+    s.rooms.push(createRoom({ presetKey: "youtube" }));
+    s.settings.keys.openai = "sk-x";
+    assert.ok(repo.saveImportBackup(s));
+    const b = repo.readImportBackup();
+    assert.equal(b.state.rooms[0].title, "유튜브 대본실");
+    assert.equal(b.state.settings.keys.openai, "");
+    repo.clearImportBackup();
+    assert.equal(repo.readImportBackup(), null);
+  });
+
+  await test("옛 메시지: 카드가 있었으면 콜 카드로 받을 수 있다", () => {
+    const m = normalizeRoom({ messages: [{ kind: "ai", status: "error", card: "카드" }, { kind: "ai", status: "error" }] }).messages;
+    assert.equal(m[0].canBridge, true);
+    assert.equal(m[1].canBridge, false);
+  });
+
+  await test("다른 탭과 합치기: 고친 방은 메시지를 합치고, 안 고친 방은 다른 탭 것", () => {
+    const a = createRoom({ presetKey: "blog" });
+    const b = createRoom({ presetKey: "free" });
+    const mine = normalizeState({ currentRoomId: b.id, rooms: [a, b] });
+    const theirs = normalizeState(JSON.parse(JSON.stringify({ currentRoomId: a.id, rooms: [a, b] })));
+    const myMsg = createMessage({ roomId: a.id, text: "이 탭" });
+    const theirMsg = createMessage({ roomId: a.id, text: "다른 탭" });
+    const deleted = mine.rooms[0].messages[0];
+    mine.rooms[0].messages.push(myMsg);
+    theirs.rooms[0].messages.push(theirMsg);
+    theirs.rooms[1].title = "다른 탭에서 바꾼 이름";
+    const myRoomA = mine.rooms[0];
+    myRoomA.messages = myRoomA.messages.filter((m) => m.id !== deleted.id);
+
+    const merged = mergeStates(mine, theirs, { dirtyRoomIds: [a.id], deletedMessageIds: [deleted.id] });
+    assert.ok(merged.rooms[0] === myRoomA, "실행 중인 방 객체를 유지");
+    const texts = merged.rooms[0].messages.map((m) => m.text);
+    assert.ok(texts.includes("이 탭") && texts.includes("다른 탭"), "양쪽 메시지가 다 있어야 합니다");
+    assert.ok(!merged.rooms[0].messages.some((m) => m.id === deleted.id), "지운 메시지는 되살리지 않습니다");
+    assert.equal(merged.rooms[1].title, "다른 탭에서 바꾼 이름");
+    assert.equal(merged.currentRoomId, b.id, "현재 방은 탭마다 따로");
+    const dropped = mergeStates(mine, theirs, { deletedRoomIds: [b.id] });
+    assert.equal(dropped.rooms.length, 1);
+  });
+
+  await test("다른 탭이 답을 받는 중인지(신호 15초)", () => {
+    const local = memoryStorage();
+    assert.equal(otherTabRunning(local), false);
+    local.setItem(RUNNING_KEY, JSON.stringify({ ts: 1000 }));
+    assert.equal(otherTabRunning(local, 5000), true);
+    assert.equal(otherTabRunning(local, 1000 + 20000), false);
+  });
+
+  /* ── 11. 콜 카드 다시 만들기 ─────────────────── */
+  describe("11. 콜 카드는 저장하지 않고 다시 만든다");
+
+  await test("다시 만든 카드는 처음 카드와 같다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "주제 뽑아 줘" }));
+    const lead = leadAi(r);
+    const runner = createRunner({
+      room: r,
+      settings: { keys: {}, models: {} },
+      signal: null,
+      onAdd: (m) => r.messages.push(m),
+      onUpdate: () => {},
+    });
+    const plan = await runner.runOne(lead, { request: "주제 뽑아 줘", mode: "plan", targets: ["클로드", "챗GPT"] });
+    assert.equal(plan.status, "bridge");
+    assert.equal(plan.canBridge, true);
+    // 뒤에 대화가 더 붙어도 그 메시지 앞까지만 들어간다
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", text: "나중에 한 말" }));
+    assert.equal(cardForMessage(r, plan, lead), plan.card);
+  });
+
+  await test("정리 카드에는 나중에 콜 카드로 올린 답도 들어간다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const lead = leadAi(r);
+    const claude = r.participants.find((p) => p.name === "클로드");
+    const runner = createRunner({ room: r, settings: { keys: {}, models: {} }, signal: null, onAdd: (m) => r.messages.push(m), onUpdate: () => {} });
+    const answer = await runner.runOne(claude, { request: "목차", mode: "answer", planText: "클로드: 목차" });
+    const summary = await runner.runOne(lead, { request: "목차", mode: "summary" });
+    Object.assign(answer, { text: "1. 도입 2. 본론", status: "sent", via: "bridge" });
+    const card = cardForMessage(r, summary, lead);
+    assert.match(card, /1\. 도입 2\. 본론/);
+    assert.match(card, /정리 지시/);
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
