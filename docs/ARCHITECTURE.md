@@ -189,7 +189,7 @@ createLocalRepository(storage) → { kind, load(), save(state), clear() }
 | 위험 | 지금의 처리 |
 | --- | --- |
 | AI 답변에 섞인 HTML/스크립트 | `markdown.js`가 **먼저 이스케이프**한 뒤 마크다운만 적용. `<script>`는 글자로 보임 |
-| API 키 노출 | 키는 `localStorage`에만. 서버·저장소·로그로 보내지 않음. 공개 저장소에 커밋 금지 |
+| API 키 노출 | 기본은 탭을 닫으면 지워지는 sessionStorage, '이 기기에 키 기억하기'를 켤 때만 localStorage(별도 칸 `cue-room:v1:keys`). 대화 본문·JSON 내보내기에는 기본으로 넣지 않음. 서버·저장소·로그로 보내지 않음 |
 | 키를 남에게 보이는 화면 | 키 입력칸은 `type=password`, 화면 캡처에도 마스킹 |
 | CORS | 각 회사가 허용하는 방식만 사용. 실패하면 복붙 브리지로 안내 |
 | 초대 링크 오용 | 1차에는 서버가 없어 `#room=` 링크가 같은 브라우저에서만 열림. 2차에서 서명된 초대 토큰으로 |

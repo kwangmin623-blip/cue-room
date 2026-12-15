@@ -21,9 +21,19 @@ import {
   leadAi,
   participantFromLibrary,
 } from "../core/models.js";
-import { createLocalRepository, emptyState, normalizeState } from "../core/repository.js";
+import {
+  KEYS_KEY,
+  RUNNING_KEY,
+  STORAGE_KEY,
+  createLocalRepository,
+  emptyState,
+  mergeStates,
+  normalizeState,
+  otherTabRunning,
+  serializeState,
+} from "../core/repository.js";
 import { parseMentions, stripMentions } from "../core/mentions.js";
-import { createRunner, preparePrompts, resolveRoute } from "../core/engine.js";
+import { cardForMessage, createRunner, preparePrompts, resolveRoute } from "../core/engine.js";
 import { roomToMarkdown, roomToPlainText, providerSummary } from "../core/export.js";
 import { dateLabel, fullLabel, relativeLabel, timeLabel } from "../core/time.js";
 import { mdToHtml } from "./markdown.js";
@@ -39,6 +49,17 @@ const ui = {
   bridge: null,
   menuOpen: false,
   modalCleanup: null,
+  saveFailed: false,
+  // 여러 탭: 다른 탭이 저장한 변경을 아직 합치지 않았으면 true
+  externalPending: false,
+  // 마지막으로 다른 탭과 맞춘 뒤 이 탭에서 바꾼 방·설정
+  dirtyRoomIds: new Set(),
+  settingsDirty: false,
+  deletedMessageIds: new Set(),
+  deletedRoomIds: new Set(),
+  syncNoticeShown: false,
+  heartbeat: null,
+  runningRoomId: null,
 };
 
 const $ = (sel) => qs(sel);
@@ -46,11 +67,102 @@ const room = () => state.rooms.find((r) => r.id === state.currentRoomId) || null
 
 /* ── 저장 ───────────────────────────────────────────── */
 function save() {
-  repo.save(state);
+  if (ui.externalPending) mergeFromOtherTab();
+  const ok = repo.save(state);
+  if (ok) {
+    ui.dirtyRoomIds.clear();
+    ui.settingsDirty = false;
+  }
+  if (ok !== !ui.saveFailed) {
+    ui.saveFailed = !ok;
+    renderMe();
+    if (!ok) {
+      toast("저장하지 못했습니다(저장 공간 부족 등). 새로고침하면 최근 대화가 사라질 수 있으니 .md나 JSON으로 내보내 두세요.", 8000);
+    } else {
+      toast("다시 저장되고 있습니다.");
+    }
+  }
+  return ok;
 }
 function touchRoom(r) {
-  if (r) r.updatedAt = new Date().toISOString();
+  if (r) {
+    r.updatedAt = new Date().toISOString();
+    ui.dirtyRoomIds.add(r.id);
+  }
   save();
+}
+/** 가져오기·초기화처럼 상태를 통째로 바꿀 때: 다른 탭과 합치지 않고 이 상태로 저장합니다. */
+function replaceState(next) {
+  state = next;
+  ui.externalPending = false;
+  ui.deletedMessageIds.clear();
+  ui.deletedRoomIds.clear();
+  ui.dirtyRoomIds.clear();
+  ui.settingsDirty = false;
+  return save();
+}
+function touchSettings() {
+  ui.settingsDirty = true;
+  save();
+}
+
+/* ── 여러 탭 ────────────────────────────────────────── */
+/** 다른 탭이 저장한 상태를 읽어 이 탭의 변경과 합칩니다. */
+function mergeFromOtherTab() {
+  ui.externalPending = false;
+  const theirs = repo.load();
+  // 답을 받는 중인 방은 실행기가 붙잡고 있으므로 항상 이 탭의 객체를 유지합니다.
+  const dirty = new Set(ui.dirtyRoomIds);
+  if (ui.runningRoomId) dirty.add(ui.runningRoomId);
+  state = mergeStates(state, theirs, {
+    dirtyRoomIds: [...dirty],
+    settingsDirty: ui.settingsDirty,
+    deletedMessageIds: [...ui.deletedMessageIds],
+    deletedRoomIds: [...ui.deletedRoomIds],
+  });
+}
+
+function onStorageEvent(e) {
+  if (e.storageArea && e.storageArea !== repo.storage) return;
+  if (e.key !== null && e.key !== STORAGE_KEY && e.key !== KEYS_KEY) return;
+  ui.externalPending = true;
+  // 모달이 열려 있으면 모달이 붙잡은 객체가 바뀌지 않게, 닫힐 때(또는 저장할 때) 합칩니다.
+  if (!$("#modal-root").hidden) return;
+  syncFromOtherTab();
+}
+
+function syncFromOtherTab() {
+  if (!ui.externalPending) return;
+  mergeFromOtherTab();
+  applyTheme();
+  renderAll();
+  if (!ui.syncNoticeShown) {
+    ui.syncNoticeShown = true;
+    toast("다른 탭에서 바뀐 내용을 합쳤습니다. 큐룸은 한 탭에서 쓰는 것이 가장 안전합니다.");
+  }
+}
+
+/** 답을 받는 동안 '이 탭이 살아 있다'는 신호. 다른 탭이 열릴 때 준비 중 메시지를 오류로 바꾸지 않게 합니다. */
+function startHeartbeat() {
+  const beat = () => {
+    try {
+      repo.storage.setItem(RUNNING_KEY, JSON.stringify({ ts: Date.now() }));
+    } catch {
+      /* 무시 */
+    }
+  };
+  beat();
+  clearInterval(ui.heartbeat);
+  ui.heartbeat = setInterval(beat, 5000);
+}
+function stopHeartbeat() {
+  clearInterval(ui.heartbeat);
+  ui.heartbeat = null;
+  try {
+    repo.storage.removeItem(RUNNING_KEY);
+  } catch {
+    /* 무시 */
+  }
 }
 
 /* ── 시작 ───────────────────────────────────────────── */
@@ -61,17 +173,21 @@ function boot() {
     const first = createRoom({ presetKey: "blog", humanName: state.settings.humanName });
     state.rooms.push(first);
     state.currentRoomId = first.id;
+    ui.dirtyRoomIds.add(first.id);
     save();
   }
 
   // 지난번에 앱을 닫아 '답변 준비 중'으로 남은 메시지는 다시 시도할 수 있게 돌려 놓습니다.
+  // 단, 다른 탭이 지금 답을 받는 중이면 그 탭의 메시지이므로 건드리지 않습니다.
   let stale = 0;
-  for (const r of state.rooms) {
+  const rooms = otherTabRunning(repo.storage) ? [] : state.rooms;
+  for (const r of rooms) {
     for (const m of r.messages) {
       if (m.status === "pending") {
         m.status = "error";
         m.error = "앱이 닫혀 답변을 받지 못했습니다. '다시 시도'를 누르면 다시 부릅니다.";
         stale += 1;
+        ui.dirtyRoomIds.add(r.id);
       }
     }
   }
@@ -85,6 +201,11 @@ function boot() {
   renderAll();
   if (repo.kind === "memory") {
     toast("이 브라우저는 저장이 막혀 있어 새로고침하면 대화가 사라집니다.");
+  } else if (repo.migratedKeys) {
+    // 옛 저장본의 키를 새 칸으로 옮기며 본문에서는 뺍니다.
+    ui.settingsDirty = true;
+    save();
+    toast("API 키를 '이 기기에 기억하기'로 옮겼습니다. 공용 기기라면 설정에서 끄세요.", 7000);
   }
 }
 
@@ -111,7 +232,10 @@ function renderMe() {
   const name = state.settings.humanName || "광민";
   $("#me-name").textContent = name;
   $("#me-avatar").textContent = name.slice(0, 1) || "나";
-  $("#me-sub").textContent = repo.kind === "memory" ? "저장 안 됨(임시)" : "이 브라우저에 저장 중";
+  const sub = $("#me-sub");
+  sub.textContent =
+    repo.kind === "memory" ? "저장 안 됨(임시)" : ui.saveFailed ? "⚠️ 저장 안 됨 · 내보내기 권장" : "이 브라우저에 저장 중";
+  sub.classList.toggle("is-warn", repo.kind === "memory" || ui.saveFailed);
 }
 
 function renderRoomList() {
@@ -374,7 +498,8 @@ function renderMessage(m, r) {
             dataset: { act: "copy-card", id: m.id },
             text: "프롬프트만 복사",
           })
-        )
+        ),
+        roundActions(m)
       )
     );
     return el;
@@ -389,7 +514,7 @@ function renderMessage(m, r) {
         h(
           "div",
           { class: "row" },
-          m.card
+          m.card || m.canBridge
             ? h("button", {
                 class: "btn btn-outline btn-sm",
                 type: "button",
@@ -403,7 +528,8 @@ function renderMessage(m, r) {
             dataset: { act: "retry", id: m.id },
             text: "다시 시도",
           })
-        )
+        ),
+        roundActions(m)
       )
     );
     return el;
@@ -411,6 +537,8 @@ function renderMessage(m, r) {
 
   const textEl = h("div", { class: "msg-text", html: mdToHtml(m.text) });
   body.append(textEl);
+  const round = roundActions(m);
+  if (round) body.append(round);
 
   if (m.via === "bridge") {
     body.append(h("div", { class: "msg-note", text: "외부 AI 앱에서 받은 답을 붙여넣은 글입니다." }));
@@ -419,6 +547,32 @@ function renderMessage(m, r) {
     body.append(h("div", { class: "msg-note", text: "연습용 데모 응답입니다. 실제 AI를 부르지 않았습니다." }));
   }
   return el;
+}
+
+/** 큐 콜러 일 분배가 '대기' 상태일 때 라운드를 이어 가는 버튼 */
+function roundActions(m) {
+  if (m.role !== "plan" || m.roundStatus !== "waiting") return null;
+  const ready = m.status === "sent" && Boolean(m.text);
+  return h(
+    "div",
+    { class: "row msg-round" },
+    ready
+      ? h("button", {
+          class: "btn btn-primary btn-sm",
+          type: "button",
+          dataset: { act: "continue-round", id: m.id },
+          text: "▶ 이어서 진행 (각자 답 → 👑 정리)",
+        })
+      : null,
+    !ready
+      ? h("button", {
+          class: "btn btn-ghost btn-sm",
+          type: "button",
+          dataset: { act: "continue-round", id: m.id },
+          text: "분배 없이 진행",
+        })
+      : null
+  );
 }
 
 function renderMentionBar() {
@@ -536,6 +690,8 @@ function bindEvents() {
     }
   });
 
+  window.addEventListener("storage", onStorageEvent);
+
   window.addEventListener("hashchange", () => {
     const id = readHashRoom();
     if (id && id !== state.currentRoomId && state.rooms.some((r) => r.id === id)) switchRoom(id, false);
@@ -556,7 +712,8 @@ async function handleTranscriptClick(e) {
     return;
   }
   if (act === "copy-card" && msg) {
-    const ok = await copyText(msg.card || "");
+    const author = r.participants.find((p) => p.id === msg.authorId);
+    const ok = await copyText(cardForMessage(r, msg, author) || "");
     toast(ok ? "프롬프트를 복사했습니다. AI 앱에 붙여 넣으세요." : "복사하지 못했습니다.");
     return;
   }
@@ -566,6 +723,10 @@ async function handleTranscriptClick(e) {
   }
   if (act === "retry" && msg) {
     retryMessage(msg);
+    return;
+  }
+  if (act === "continue-round" && msg) {
+    continueLeadRound(r, msg);
   }
 }
 
@@ -632,10 +793,33 @@ function handleLead() {
   }
   const input = $("#composer-input");
   const text = input.value.trim();
+
+  // 입력이 비어 있고 분배를 기다리는 라운드가 있으면, 새 라운드 대신 그 요청으로 이어 갑니다.
+  if (!text) {
+    const waiting = latestWaitingPlan(r);
+    if (waiting) {
+      if (waiting.status === "sent" && waiting.text) return continueLeadRound(r, waiting);
+      if (waiting.status === "bridge" || waiting.canBridge) {
+        openBridge({ participantId: waiting.authorId, msgId: waiting.id, request: waiting.request, mode: "plan" });
+        toast("👑 일 분배를 콜 카드로 받아 올리면 이어서 진행합니다.");
+        return;
+      }
+      return retryMessage(waiting);
+    }
+  }
+
   if (text) addUserMessage(text);
   input.value = "";
   autoGrow(input);
   runLeadRound(text || "지금까지 대화를 하나의 결론으로 정리해 주세요.");
+}
+
+function latestWaitingPlan(r) {
+  for (let i = r.messages.length - 1; i >= 0; i -= 1) {
+    const m = r.messages[i];
+    if (m.role === "plan" && m.roundStatus === "waiting") return m;
+  }
+  return null;
 }
 
 function setBusy(busy) {
@@ -666,82 +850,119 @@ function makeRunner(r) {
   });
 }
 
-async function runAnswers({ request, targets, planText = "" }) {
-  const r = room();
-  if (!r) return;
-  if (ui.busy || targets.length === 0) return;
+const aborted = () => Boolean(ui.abort?.signal.aborted);
 
+/** 한 번의 실행(답 받기)을 감쌉니다: 바쁨 표시 · 멈추기 · 다른 탭 신호 · 끝난 뒤 저장 */
+async function withRun(r, fn) {
   ui.abort = new AbortController();
+  ui.runningRoomId = r.id;
   setBusy(true);
-  const runner = makeRunner(r);
-
+  startHeartbeat();
   try {
-    const finished = [];
-    for (const target of targets) {
-      if (ui.abort.signal.aborted) break;
-      finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
-    }
-    if (!ui.abort.signal.aborted) maybeOpenBridge(finished);
+    await fn(makeRunner(r));
   } finally {
     setBusy(false);
     ui.abort = null;
+    stopHeartbeat();
+    ui.dirtyRoomIds.add(r.id);
     save();
+    ui.runningRoomId = null;
     renderHeader();
     renderCrew();
     $("#composer-input").focus();
   }
 }
 
+async function runAnswers({ request, targets, planText = "" }) {
+  const r = room();
+  if (!r) return;
+  if (ui.busy || targets.length === 0) return;
+
+  await withRun(r, async (runner) => {
+    const finished = [];
+    for (const target of targets) {
+      if (aborted()) break;
+      finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
+    }
+    if (!aborted()) maybeOpenBridge(finished);
+  });
+}
+
+/**
+ * 👑 큐 콜러 라운드: ① 일 분배 → ② 다른 AI들이 각자 답 → ③ 정리.
+ * 분배를 바로 받지 못하면(콜 카드·오류·멈춤) 분배 메시지를 '대기'로 두고 멈춥니다.
+ * 콜 카드로 분배를 올리거나 '이어서 진행'을 누르면 같은 요청으로 ②·③을 이어 갑니다.
+ */
 async function runLeadRound(request) {
   const r = room();
-  const lead = leadAi(r);
+  const lead = r ? leadAi(r) : null;
   if (!r || !lead || ui.busy) return;
 
-  ui.abort = new AbortController();
-  setBusy(true);
-  const runner = makeRunner(r);
+  // 새 라운드를 시작하면 앞서 기다리던 라운드는 내려놓습니다.
+  for (const m of r.messages) if (m.role === "plan" && m.roundStatus === "waiting") m.roundStatus = null;
   const targets = activeAis(r).filter((p) => p.id !== lead.id);
-  const finished = [];
 
-  try {
+  await withRun(r, async (runner) => {
     const planMsg = await runner.runOne(lead, {
       request,
       mode: "plan",
       targets: targets.map((t) => t.name),
     });
-    finished.push(planMsg);
-    const planOk = planMsg.status === "sent" && planMsg.text;
 
-    if (!planOk) {
-      addSystemMessage(
-        `👑 ${lead.name}에게 일 분배를 받지 못했습니다. 그래도 ${targets.length ? "다른 AI들이" : "혼자서"} 요청대로 답합니다. ` +
-          `콜 카드로 ${lead.name} 답을 받아 올린 뒤 다시 눌러 보세요.`
-      );
+    if (planMsg.status === "sent" && planMsg.text) {
+      planMsg.roundStatus = "done";
+      touchRoom(r);
+      const finished = await runRoundRest(runner, r, lead, planMsg);
+      if (!aborted()) maybeOpenBridge([planMsg, ...finished]);
+      return;
     }
 
-    for (const target of targets) {
-      if (ui.abort.signal.aborted) break;
-      finished.push(
-        await runner.runOne(target, {
-          request,
-          mode: "answer",
-          planText: planOk ? planMsg.text : "",
-        })
-      );
+    planMsg.roundStatus = "waiting";
+    touchRoom(r);
+    if (aborted()) {
+      renderTranscript();
+      return;
     }
+    addSystemMessage(
+      `👑 ${lead.name}의 일 분배를 기다립니다. 콜 카드로 분배를 받아 [방에 올리기]를 누르면 ` +
+        `나머지 AI 답변과 👑 정리로 이어집니다. 분배 없이 가려면 '분배 없이 진행'을 누르세요.`,
+      r
+    );
+    maybeOpenBridge([planMsg]);
+  });
+}
 
-    if (!ui.abort.signal.aborted && planOk) {
-      finished.push(await runner.runOne(lead, { request, mode: "summary" }));
-    }
-    if (!ui.abort.signal.aborted) maybeOpenBridge(finished);
-  } finally {
-    setBusy(false);
-    ui.abort = null;
-    save();
-    renderHeader();
-    renderCrew();
-    $("#composer-input").focus();
+/** 라운드의 ②·③: 다른 AI들이 분배대로 답하고, 큐 콜러가 정리합니다. */
+async function runRoundRest(runner, r, lead, planMsg) {
+  const planText = planMsg.status === "sent" ? planMsg.text : "";
+  const request = planMsg.request || "";
+  const targets = activeAis(r).filter((p) => p.id !== lead.id);
+  const finished = [];
+  for (const target of targets) {
+    if (aborted()) return finished;
+    finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
   }
+  if (!aborted()) finished.push(await runner.runOne(lead, { request, mode: "summary" }));
+  return finished;
+}
+
+/** 대기 중인 일 분배에서 라운드를 이어 갑니다(콜 카드로 분배를 올린 뒤, 또는 '분배 없이 진행'). */
+function continueLeadRound(roomRef, planRef) {
+  // 다른 탭과 합치는 사이 객체가 바뀌었을 수 있어 id로 다시 찾습니다.
+  const r = state.rooms.find((x) => x.id === roomRef?.id);
+  const planMsg = r?.messages.find((m) => m.id === planRef?.id);
+  if (!r || !planMsg) return;
+  if (ui.busy) return toast("아직 답변을 받는 중입니다.");
+  const lead = findParticipant(r, planMsg.authorId) || leadAi(r);
+  if (!lead) return toast("이 방에 👑 큐 콜러가 없어 이어 갈 수 없습니다.");
+
+  planMsg.roundStatus = "done";
+  touchRoom(r);
+  renderTranscript();
+  withRun(r, async (runner) => {
+    const finished = await runRoundRest(runner, r, lead, planMsg);
+    if (!aborted()) maybeOpenBridge(finished);
+  });
 }
 
 function maybeOpenBridge(messages) {
@@ -762,34 +983,38 @@ function retryMessage(msg) {
   if (!r || !p) return;
   if (ui.busy) return toast("아직 답변을 받는 중입니다.");
 
+  const wasWaitingPlan = msg.role === "plan" && msg.roundStatus === "waiting";
   r.messages = r.messages.filter((m) => m.id !== msg.id);
+  ui.deletedMessageIds.add(msg.id);
+  touchRoom(r);
   renderTranscript();
 
   const mode = msg.mode || "answer";
-  ui.abort = new AbortController();
-  setBusy(true);
-  const runner = makeRunner(r);
-  (async () => {
-    try {
-      const retried = await runner.runOne(p, {
-        request: msg.request || "",
-        mode,
-        planText: msg.planText || "",
-        targets: msg.targets || [],
-      });
-      maybeOpenBridge([retried]);
-    } finally {
-      setBusy(false);
-      ui.abort = null;
-      save();
-      renderHeader();
-      renderCrew();
+  withRun(r, async (runner) => {
+    const retried = await runner.runOne(p, {
+      request: msg.request || "",
+      mode,
+      planText: msg.planText || "",
+      targets: msg.targets || [],
+    });
+    // 기다리던 일 분배를 다시 받았으면 라운드를 이어 갑니다.
+    if (wasWaitingPlan) {
+      if (retried.status === "sent" && retried.text && !aborted()) {
+        retried.roundStatus = "done";
+        touchRoom(r);
+        const finished = await runRoundRest(runner, r, p, retried);
+        if (!aborted()) maybeOpenBridge([retried, ...finished]);
+        return;
+      }
+      retried.roundStatus = "waiting";
+      touchRoom(r);
+      renderTranscript();
     }
-  })();
+    if (!aborted()) maybeOpenBridge([retried]);
+  });
 }
 
-function addSystemMessage(text) {
-  const r = room();
+function addSystemMessage(text, r = room()) {
   if (!r) return;
   r.messages.push(createMessage({ roomId: r.id, kind: "system", text }));
   touchRoom(r);
@@ -885,9 +1110,12 @@ async function handleRoomMenu(action) {
       danger: true,
       onConfirm: () => {
         state.rooms = state.rooms.filter((x) => x.id !== r.id);
+        ui.deletedRoomIds.add(r.id);
+        ui.dirtyRoomIds.delete(r.id);
         if (!state.rooms.length) {
           const fresh = createRoom({ presetKey: "blog", humanName: state.settings.humanName });
           state.rooms.push(fresh);
+          ui.dirtyRoomIds.add(fresh.id);
         }
         state.currentRoomId = state.rooms[0].id;
         save();
@@ -951,6 +1179,7 @@ function closeModal() {
     ui.modalCleanup();
     ui.modalCleanup = null;
   }
+  syncFromOtherTab();
 }
 
 function confirmDialog({ title, message, confirmText = "확인", danger = false, onConfirm }) {
@@ -1072,6 +1301,7 @@ function openNewRoom() {
           const title = titleInput.value.trim() || preset?.title || "새 작업실";
           const r = createRoom({ title, emoji, presetKey, humanName: state.settings.humanName });
           state.rooms.push(r);
+          ui.dirtyRoomIds.add(r.id);
           closeModal();
           switchRoom(r.id);
           toast(`"${r.title}" 방을 만들었습니다.`);
@@ -1411,11 +1641,54 @@ function openSettings() {
     );
   }
 
+  const rememberKeys = switchRow({
+    title: "이 기기에 키 기억하기",
+    desc:
+      "끄면(기본) 키는 이 탭에만 있고 탭을 닫으면 지워집니다. 켜면 브라우저에 계속 남아, " +
+      "같은 github.io 주소의 다른 페이지 스크립트도 읽을 수 있습니다. 내 기기에서만 켜세요.",
+    checked: s.rememberKeys === true,
+  });
+
   const autoBridge = switchRow({
     title: "키 없는 AI를 부르면 콜 카드를 바로 열기",
     desc: "끄면 대화에 '콜 카드 열기' 버튼만 남깁니다.",
     checked: s.autoOpenBridge !== false,
   });
+
+  const exportKeys = switchRow({
+    title: "JSON 내보내기에 API 키 포함",
+    desc: "끄면(기본) 키를 빼고 내보냅니다. 켜면 파일을 가진 사람 누구나 그 키로 사용료를 쓸 수 있습니다.",
+    checked: false,
+  });
+
+  const backup = repo.readImportBackup();
+  const undoImport = backup
+    ? h("button", {
+        class: "btn btn-outline btn-sm",
+        type: "button",
+        onclick: () =>
+          confirmDialog({
+            title: "가져오기 전으로 되돌릴까요?",
+            message:
+              `${backup.savedAt ? fullLabel(backup.savedAt) + "에 " : ""}JSON을 가져오기 직전 상태(방 ${backup.state.rooms.length}개)로 돌아갑니다. ` +
+              "지금의 방과 대화는 그 상태로 바뀝니다. API 키는 지금 것을 그대로 둡니다.",
+            confirmText: "되돌리기",
+            danger: true,
+            onConfirm: () => {
+              const next = backup.state;
+              next.settings.keys = { ...state.settings.keys };
+              next.settings.rememberKeys = state.settings.rememberKeys;
+              replaceState(next);
+              repo.clearImportBackup();
+              applyTheme();
+              closeModal();
+              renderAll();
+              toast("가져오기 전 상태로 되돌렸습니다.");
+            },
+          }),
+        text: "가져오기 전으로 되돌리기",
+      })
+    : null;
 
   openModal({
     title: "설정",
@@ -1431,16 +1704,18 @@ function openSettings() {
       h("p", {
         class: "notice",
         html:
-          "키는 <strong>이 브라우저(localStorage)에만</strong> 저장되고 서버(저장소·Pages)로 가지 않습니다. " +
-          "공용 컴퓨터에서는 쓰지 마세요. 넣은 키의 사용료는 그 키의 계정에서 나갑니다.",
+          "키는 <strong>이 브라우저 안에만</strong> 있고 서버(저장소·Pages)로 가지 않습니다. " +
+          "기본값은 <strong>이 탭을 닫으면 지워짐</strong>입니다. 공용 컴퓨터에서는 쓰지 마세요. 넣은 키의 사용료는 그 키의 계정에서 나갑니다.",
       }),
       ...blocks,
+      rememberKeys.el,
       h("p", {
         class: "help",
         text: "키 발급: 제미나이는 aistudio.google.com/apikey (무료), OpenAI는 platform.openai.com/api-keys, Anthropic은 console.anthropic.com/settings/keys",
       }),
       autoBridge.el,
       h("h3", { style: "font-size:13.5px;margin-top:4px", text: "데이터" }),
+      exportKeys.el,
       h(
         "div",
         { class: "row-3" },
@@ -1448,11 +1723,13 @@ function openSettings() {
           class: "btn btn-outline btn-sm",
           type: "button",
           onclick: () => {
+            const withKeys = exportKeys.get();
             downloadText(
               `cue-room-backup-${dateLabel(new Date().toISOString()).replace(/\./g, "")}.json`,
-              JSON.stringify(state, null, 2),
+              JSON.stringify(serializeState(state, { includeKeys: withKeys }), null, 2),
               "application/json"
             );
+            toast(withKeys ? "API 키를 포함해 내보냈습니다. 파일을 남에게 주지 마세요." : "API 키를 빼고 내보냈습니다.");
           },
           text: "JSON 내보내기",
         }),
@@ -1473,11 +1750,11 @@ function openSettings() {
               danger: true,
               onConfirm: () => {
                 repo.clear();
-                state = emptyState();
+                const next = emptyState();
                 const fresh = createRoom({ presetKey: "blog", humanName: "광민" });
-                state.rooms.push(fresh);
-                state.currentRoomId = fresh.id;
-                save();
+                next.rooms.push(fresh);
+                next.currentRoomId = fresh.id;
+                replaceState(next);
                 applyTheme();
                 closeModal();
                 renderAll();
@@ -1487,7 +1764,11 @@ function openSettings() {
           text: "전체 초기화",
         })
       ),
-      h("p", { class: "help", text: "큐룸 1차 프로토타입 · 저장 위치: 이 브라우저 localStorage (cue-room:v1)" }),
+      undoImport ? h("div", { class: "row" }, undoImport) : null,
+      h("p", {
+        class: "help",
+        text: "큐룸 1차 프로토타입 · 저장 위치: 이 브라우저 localStorage (cue-room:v1) · 키: 이 탭(sessionStorage) 또는 '기억하기'를 켜면 localStorage",
+      }),
     ],
     foot: [
       h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
@@ -1496,9 +1777,11 @@ function openSettings() {
         type: "button",
         onclick: () => {
           const name = nameInput.value.trim() || "광민";
+          const wasRemembered = state.settings.rememberKeys === true;
           state.settings.humanName = name;
           state.settings.theme = themeSelect.value;
           state.settings.autoOpenBridge = autoBridge.get();
+          state.settings.rememberKeys = rememberKeys.get();
           for (const id of Object.keys(keyInputs)) {
             const value = keyInputs[id].value.trim();
             if (value) state.settings.keys[id] = value;
@@ -1510,14 +1793,21 @@ function openSettings() {
               if (p.kind === "human" && p.name !== name && r.participants.filter((x) => x.kind === "human").length === 1) {
                 p.name = name;
                 p.emoji = name.slice(0, 1);
+                ui.dirtyRoomIds.add(r.id);
               }
             }
           }
           applyTheme();
-          save();
+          touchSettings();
           closeModal();
           renderAll();
-          toast("설정을 저장했습니다.");
+          if (state.settings.rememberKeys && !wasRemembered) {
+            toast("키를 이 기기에 기억합니다. 같은 github.io 주소의 다른 페이지도 읽을 수 있으니 내 기기에서만 쓰세요.", 7000);
+          } else if (!state.settings.rememberKeys && wasRemembered) {
+            toast("키를 이 탭에만 둡니다. 탭을 닫으면 지워집니다.");
+          } else {
+            toast("설정을 저장했습니다.");
+          }
         },
         text: "저장",
       }),
@@ -1528,20 +1818,49 @@ function openSettings() {
   $("#modal-body").append(importInput);
   importInput.addEventListener("change", async () => {
     const file = importInput.files?.[0];
+    importInput.value = "";
     if (!file) return;
+    let next;
     try {
-      const text = await file.text();
-      const next = normalizeState(JSON.parse(text));
+      next = normalizeState(JSON.parse(await file.text()));
       if (!next.rooms.length) throw new Error("방이 없습니다.");
-      state = next;
-      save();
-      applyTheme();
-      closeModal();
-      renderAll();
-      toast("백업을 불러왔습니다.");
     } catch (err) {
       toast(`불러오지 못했습니다: ${err.message}`);
+      return;
     }
+    const fileKeys = Object.keys(next.settings.keys).filter((id) => next.settings.keys[id]);
+    const msgCount = next.rooms.reduce((n, r) => n + r.messages.length, 0);
+    confirmDialog({
+      title: "백업으로 덮어쓸까요?",
+      message:
+        `지금 방 ${state.rooms.length}개가 파일의 방 ${next.rooms.length}개(대화 ${msgCount}개)로 바뀝니다. ` +
+        "바꾸기 직전 상태는 이 브라우저에 남겨 두고, 설정 → '가져오기 전으로 되돌리기'로 돌아갈 수 있습니다. " +
+        (fileKeys.length
+          ? "파일에 든 API 키는 지금 키가 없는 칸에만 넣습니다."
+          : "API 키는 지금 것을 그대로 둡니다."),
+      confirmText: "덮어쓰기",
+      danger: true,
+      onConfirm: () => {
+        if (!repo.saveImportBackup(state)) {
+          // 저장 공간이 모자라 백업을 못 남기면 파일로라도 받아 둡니다.
+          downloadText(
+            `cue-room-before-import-${Date.now()}.json`,
+            JSON.stringify(serializeState(state), null, 2),
+            "application/json"
+          );
+          toast("되돌리기용 백업을 브라우저에 남기지 못해 파일로 내려받았습니다.", 6000);
+        }
+        const keys = { ...state.settings.keys };
+        for (const id of fileKeys) if (!keys[id]) keys[id] = next.settings.keys[id];
+        next.settings.keys = keys;
+        next.settings.rememberKeys = state.settings.rememberKeys;
+        replaceState(next);
+        applyTheme();
+        closeModal();
+        renderAll();
+        toast("백업을 불러왔습니다. 설정에서 가져오기 전으로 되돌릴 수 있습니다.", 5000);
+      },
+    });
   });
 }
 
@@ -1569,14 +1888,24 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
 
   const rebuild = () => {
     const req = requestInput.value.trim() || "(요청 없음)";
-    const prepared = preparePrompts({ room: r, participant: p, request: req, mode: state0.mode });
+    const prepared = preparePrompts({
+      room: r,
+      participant: p,
+      request: req,
+      mode: state0.mode,
+      planText: msg?.planText || "",
+      targets: msg?.targets || [],
+      beforeId: msg?.id || null,
+    });
     state0.prompt = prepared.card;
     promptArea.value = prepared.card;
   };
 
-  if (msg?.card) {
-    state0.prompt = msg.card;
-    promptArea.value = msg.card;
+  if (msg) {
+    // 카드 글은 저장하지 않으므로, 그 메시지 앞까지의 대화로 다시 만듭니다.
+    // (콜 카드로 먼저 올린 다른 AI 답도 여기서 함께 들어갑니다.)
+    state0.prompt = cardForMessage(r, msg, p);
+    promptArea.value = state0.prompt;
   } else {
     rebuild();
   }
@@ -1620,6 +1949,7 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
         onclick: () => {
           const answer = answerArea.value.trim();
           if (!answer) return toast("답변을 붙여 넣어 주세요.");
+          const continueRound = msg?.role === "plan" && msg.roundStatus === "waiting";
           if (msg) {
             Object.assign(msg, { text: answer, status: "sent", via: "bridge", error: null, card: null });
           } else {
@@ -1639,6 +1969,15 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
           touchRoom(r);
           renderTranscript();
           closeModal();
+          if (continueRound) {
+            if (ui.busy) {
+              toast("일 분배를 올렸습니다. 지금 답을 받는 중이라, 끝난 뒤 '이어서 진행'을 눌러 주세요.");
+            } else {
+              toast("일 분배를 올렸습니다. 나머지 AI 답변과 👑 정리로 이어 갑니다.");
+              continueLeadRound(r, msg);
+            }
+            return;
+          }
           toast(`${p.name} 답변을 방에 올렸습니다.`);
         },
         text: "방에 올리기",
@@ -1657,14 +1996,14 @@ function lastHumanText(r) {
 
 /* ── 토스트 ─────────────────────────────────────────── */
 let toastTimer = null;
-function toast(message) {
+function toast(message, ms = 3200) {
   const el = $("#toast");
   el.textContent = message;
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 3200);
+  }, ms);
 }
 
 /* ── 시작 ───────────────────────────────────────────── */
