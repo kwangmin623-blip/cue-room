@@ -480,6 +480,15 @@ function bindEvents() {
 
   const input = $("#composer-input");
   input.addEventListener("input", () => autoGrow(input));
+  const fitPlaceholder = () => {
+    const narrow =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-width: 560px)").matches
+        : window.innerWidth <= 560;
+    input.placeholder = narrow ? "@이름으로 부르기" : "무엇을 시킬까요? @이름으로 부르기";
+  };
+  fitPlaceholder();
+  window.addEventListener("resize", fitPlaceholder);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
