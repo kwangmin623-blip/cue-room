@@ -758,6 +758,7 @@ function addSystemMessage(text) {
 function switchRoom(id, updateHash = true) {
   if (id === state.currentRoomId) {
     closePanels();
+    renderAll();
     return;
   }
   state.currentRoomId = id;
@@ -1024,8 +1025,6 @@ function openNewRoom() {
           const title = titleInput.value.trim() || preset?.title || "새 작업실";
           const r = createRoom({ title, emoji, presetKey, humanName: state.settings.humanName });
           state.rooms.push(r);
-          state.currentRoomId = r.id;
-          save();
           closeModal();
           switchRoom(r.id);
           toast(`"${r.title}" 방을 만들었습니다.`);

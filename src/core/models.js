@@ -192,6 +192,11 @@ export function createMessage({
   provider = null,
   via = null,
   error = null,
+  card = null,
+  request = "",
+  mode = "answer",
+  planText = "",
+  targets = [],
 } = {}) {
   return {
     id: uid("m"),
@@ -207,6 +212,11 @@ export function createMessage({
     provider,
     via,
     error,
+    card,
+    request,
+    mode,
+    planText,
+    targets,
     createdAt: nowIso(),
   };
 }
@@ -214,7 +224,7 @@ export function createMessage({
 /**
  * 방 생성. presetKey가 있으면 프리셋 참가자를 채웁니다.
  */
-export function createRoom({ title, emoji = "🎛️", presetKey = null, humanName = "광민" } = {}) {
+export function createRoom({ title, emoji = null, presetKey = null, humanName = "광민" } = {}) {
   const preset = PRESETS.find((p) => p.key === presetKey) || null;
   const room = {
     id: uid("room"),

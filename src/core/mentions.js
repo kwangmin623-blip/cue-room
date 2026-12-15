@@ -16,7 +16,7 @@ export function parseMentions(text, participants = []) {
   const result = { all: false, ids: [], names: [] };
   if (!text || typeof text !== "string") return result;
 
-  if (/@(all|전체|모두)(?![가-힣A-Za-z0-9_])/i.test(text)) result.all = true;
+  if (/@(all|전체|모두)(?![A-Za-z0-9_])/i.test(text)) result.all = true;
 
   const aliases = [];
   for (const p of participants) {
@@ -30,7 +30,8 @@ export function parseMentions(text, participants = []) {
   const found = new Map();
   for (const { alias, id, name } of aliases) {
     if (!alias) continue;
-    const re = new RegExp(`@${escapeRegExp(alias)}(?![가-힣A-Za-z0-9_])`, "i");
+    // 한글 조사를 붙여 써도(@클로드한테) 잡히되, 이름 뒤에 영문·숫자가 이어지면(@클로드2) 다른 이름으로 봅니다.
+    const re = new RegExp(`@${escapeRegExp(alias)}(?![A-Za-z0-9_])`, "i");
     if (re.test(text) && !found.has(id)) found.set(id, name);
   }
 
@@ -45,7 +46,7 @@ export function stripMentions(text, participants = []) {
   let out = text || "";
   const names = participants.filter((p) => p.kind === "ai").map((p) => p.name).filter(Boolean);
   for (const name of names.sort((a, b) => b.length - a.length)) {
-    out = out.replace(new RegExp(`@${escapeRegExp(name)}(?![가-힣A-Za-z0-9_])`, "gi"), "").trim();
+    out = out.replace(new RegExp(`@${escapeRegExp(name)}(?![A-Za-z0-9_])`, "gi"), "").trim();
   }
   return out.replace(/^[\s,]+/, "");
 }

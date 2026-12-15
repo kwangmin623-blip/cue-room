@@ -10,8 +10,8 @@
 
 import { MAX_CONTEXT_CHARS, PROVIDERS, createMessage } from "./models.js";
 import { buildSystemPrompt, buildUserPrompt, buildTranscript, buildCallCard } from "./prompt.js";
-import { BridgeNeeded, ProviderError } from "./providers/http.js";
-import { callAdapter } from "./providers/index.js";
+import { BridgeNeeded, ProviderError } from "../providers/http.js";
+import { callAdapter } from "../providers/index.js";
 
 /** 이 AI를 어떻게 부를 수 있는지 */
 export function resolveRoute(participant, settings) {

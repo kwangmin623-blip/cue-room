@@ -119,7 +119,7 @@ export function runSelftest() {
     assert.deepEqual(namesOf("@제미나이 확인하고 @클로드 정리해 줘"), ["클로드", "제미나이"]);
   });
   test("이름이 겹쳐도 정확히 잡는다", () => {
-    assert.deepEqual(namesOf("@말랑이랑 @챗GPT 불러"), ["말랑이", "챗GPT"]);
+    assert.deepEqual(namesOf("@말랑이랑 @챗GPT 불러"), ["챗GPT", "말랑이"]);
     assert.deepEqual(namesOf("@클로드야"), ["클로드"]);
     assert.deepEqual(namesOf("@클로드2"), [], "@클로드2는 다른 이름");
   });
@@ -187,10 +187,15 @@ export function runSelftest() {
     assert.equal(route.mode, "bridge");
     assert.match(route.reason, /키가 없습니다/);
   });
-  test("키가 있으면 API", () => {
-    const route = resolveRoute(claude, { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } });
+  test("키가 있으면 API (참가자 모델이 설정보다 우선)", () => {
+    const route = resolveRoute(
+      { ...claude, model: "" },
+      { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } }
+    );
     assert.equal(route.mode, "api");
     assert.equal(route.model, "claude-x");
+    const own = resolveRoute(claude, { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } });
+    assert.equal(own.model, claude.model, "참가자에 모델을 박아 두었으면 그걸 쓴다");
   });
   test("복붙 브리지 제공자는 항상 브리지", () => {
     const pickle = room.participants.find((p) => p.name === "피크리");
