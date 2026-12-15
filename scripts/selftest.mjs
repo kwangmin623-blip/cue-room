@@ -9,7 +9,7 @@
 
 import { runSelftest } from "../tests/selftest.js";
 
-const { results, passed, failed } = runSelftest();
+const { results, passed, failed } = await runSelftest();
 
 for (const item of results) {
   if (item.type === "group") {

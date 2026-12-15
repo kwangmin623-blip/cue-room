@@ -16,7 +16,7 @@
   .summary.bad { color: var(--danger); border-color: rgba(242,119,122,.35); }
   .grp { margin: 18px 0 6px; font-size: 13px; font-weight: 700; color: var(--muted); }
   .case { font-size: 13.5px; padding: 3px 0; display: flex; gap: 8px; }
-  .case .mark { width: 16px; flex: none; }
+  .case .mark { width: 16px; flex: none; font-weight: 700; }
   .case.pass .mark { color: var(--ok); }
   .case.fail { color: var(--danger); }
   .case .why { color: var(--muted); font-size: 12px; display: block; }
@@ -37,7 +37,7 @@
   const out = document.getElementById("out");
 
   try {
-    const { results, passed, failed } = runSelftest();
+    const { results, passed, failed } = await runSelftest();
     summary.textContent = `${passed}개 통과 · ${failed}개 실패`;
     summary.classList.add(failed ? "bad" : "ok");
     document.title = `${failed ? "✗" : "✓"} 큐룸 자체 점검 (${passed}/${passed + failed})`;

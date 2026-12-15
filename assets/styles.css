@@ -690,7 +690,8 @@ html[data-theme="light"] .btn-primary {
   .topbar { padding: 10px 12px; }
   .room-title { font-size: 15px; }
   .composer { padding-left: 10px; padding-right: 10px; }
-  .composer-actions #btn-lead span { display: none; }
+  .composer-actions #btn-lead .btn-label { display: none; }
+  #composer-input { font-size: 14.5px; }
   .row-2 { grid-template-columns: 1fr; }
   .msg-actions { opacity: 1; }
   .modal { border-radius: 16px; }

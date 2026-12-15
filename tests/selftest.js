@@ -22,8 +22,13 @@ import { parseMentions, stripMentions } from "../src/core/mentions.js";
 import { buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
 import { roomToMarkdown, roomToPlainText } from "../src/core/export.js";
 import { emptyState, normalizeState } from "../src/core/repository.js";
-import { resolveRoute } from "../src/core/engine.js";
+import { resolveRoute, callAI, createRunner } from "../src/core/engine.js";
 import { mdToHtml } from "../src/ui/markdown.js";
+import * as gemini from "../src/providers/gemini.js";
+import * as openai from "../src/providers/openai.js";
+import * as anthropic from "../src/providers/anthropic.js";
+import { callAdapter } from "../src/providers/index.js";
+import { ProviderError, BridgeNeeded } from "../src/providers/http.js";
 
 const j = (v) => JSON.stringify(v);
 
@@ -45,7 +50,7 @@ const assert = {
   },
 };
 
-export function runSelftest() {
+export async function runSelftest() {
   const results = [];
   let group = "";
 
@@ -53,9 +58,9 @@ export function runSelftest() {
     group = name;
     results.push({ type: "group", name });
   };
-  const test = (name, fn) => {
+  const test = async (name, fn) => {
     try {
-      fn();
+      await fn();
       results.push({ type: "pass", group, name });
     } catch (err) {
       results.push({ type: "fail", group, name, message: err?.message || String(err) });
@@ -292,6 +297,181 @@ export function runSelftest() {
     assert.equal(msg.status, "bridge");
     assert.equal(msg.card, "카드");
     assert.equal(round.rooms[0].participants.length, a.participants.length);
+  });
+
+  /* ── 8. AI 어댑터 요청 모양 ────────────────── */
+  describe("8. AI 어댑터 요청·응답");
+
+  const fakeRes = (body, { ok = true, status = 200 } = {}) => ({
+    ok,
+    status,
+    json: async () => body,
+  });
+  const withFetch = async (handler, fn) => {
+    const prev = globalThis.fetch;
+    globalThis.fetch = handler;
+    try {
+      return await fn();
+    } finally {
+      globalThis.fetch = prev;
+    }
+  };
+
+  await test("제미나이: 엔드포인트·헤더·본문·파싱", async () => {
+    let seen = null;
+    const text = await withFetch(
+      async (url, opts) => {
+        seen = { url, opts };
+        return fakeRes({ candidates: [{ content: { parts: [{ text: "안녕" }, { text: "하세요" }] } }] });
+      },
+      () => gemini.complete({ apiKey: "K", model: "gemini-x", system: "SYS", prompt: "PROMPT" })
+    );
+    assert.equal(text, "안녕하세요");
+    assert.match(seen.url, /models\/gemini-x:generateContent/);
+    assert.equal(seen.opts.headers["x-goog-api-key"], "K");
+    const body = JSON.parse(seen.opts.body);
+    assert.equal(body.systemInstruction.parts[0].text, "SYS");
+    assert.equal(body.contents[0].parts[0].text, "PROMPT");
+  });
+
+  await test("OpenAI: Bearer·메시지 배열·파싱", async () => {
+    let seen = null;
+    const text = await withFetch(
+      async (url, opts) => {
+        seen = { url, opts };
+        return fakeRes({ choices: [{ message: { content: "답" } }] });
+      },
+      () => openai.complete({ apiKey: "sk-x", model: "gpt-x", system: "SYS", prompt: "PROMPT" })
+    );
+    assert.equal(text, "답");
+    assert.match(seen.url, /api\.openai\.com\/v1\/chat\/completions/);
+    assert.equal(seen.opts.headers.Authorization, "Bearer sk-x");
+    const body = JSON.parse(seen.opts.body);
+    assert.equal(body.model, "gpt-x");
+    assert.equal(body.messages[0].role, "system");
+    assert.equal(body.messages[1].content, "PROMPT");
+  });
+
+  await test("Anthropic: 브라우저 직결 헤더·system 분리·파싱", async () => {
+    let seen = null;
+    const text = await withFetch(
+      async (url, opts) => {
+        seen = { url, opts };
+        return fakeRes({ content: [{ type: "text", text: "정리했습니다" }] });
+      },
+      () => anthropic.complete({ apiKey: "sk-ant", model: "claude-x", system: "SYS", prompt: "PROMPT" })
+    );
+    assert.equal(text, "정리했습니다");
+    assert.match(seen.url, /api\.anthropic\.com\/v1\/messages/);
+    assert.equal(seen.opts.headers["x-api-key"], "sk-ant");
+    assert.equal(seen.opts.headers["anthropic-version"], "2023-06-01");
+    assert.equal(seen.opts.headers["anthropic-dangerous-direct-browser-access"], "true");
+    const body = JSON.parse(seen.opts.body);
+    assert.equal(body.system, "SYS");
+    assert.equal(body.messages[0].content, "PROMPT");
+  });
+
+  await test("API 오류는 상태·이유를 담은 ProviderError", async () => {
+    let error = null;
+    try {
+      await withFetch(
+        async () => fakeRes({ error: { message: "quota exceeded" } }, { ok: false, status: 429 }),
+        () => gemini.complete({ apiKey: "K", model: "m", system: "s", prompt: "p" })
+      );
+    } catch (err) {
+      error = err;
+    }
+    assert.ok(error instanceof ProviderError, "ProviderError여야 합니다");
+    assert.equal(error.status, 429);
+    assert.match(error.message, /quota exceeded/);
+    assert.match(error.message, /429/);
+  });
+
+  await test("네트워크 차단은 복붙 브리지 안내로 바뀐다", async () => {
+    let error = null;
+    try {
+      await withFetch(
+        async () => {
+          throw new TypeError("Failed to fetch");
+        },
+        () => callAdapter("openai", { apiKey: "k", model: "m", system: "s", prompt: "p" })
+      );
+    } catch (err) {
+      error = err;
+    }
+    assert.ok(error instanceof ProviderError);
+    assert.match(error.message, /복붙 브리지/);
+  });
+
+  await test("키가 비어 있으면 호출 전에 막는다", async () => {
+    let error = null;
+    try {
+      await openai.complete({ apiKey: "", model: "m", system: "s", prompt: "p" });
+    } catch (err) {
+      error = err;
+    }
+    assert.match(error?.message || "", /API 키가 없습니다/);
+  });
+
+  /* ── 9. 실행기 ───────────────────────────────── */
+  describe("9. 실행기(engine): 대화에 답을 남기는 흐름");
+
+  await test("데모 실행기는 답을 메시지로 남긴다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const p = { ...r.participants[1], provider: "demo" };
+    const added = [];
+    const runner = createRunner({
+      room: r,
+      settings: { keys: {}, models: {} },
+      signal: null,
+      onAdd: (m) => added.push(m),
+      onUpdate: () => {},
+    });
+    const msg = await runner.runOne(p, { request: "테스트 요청" });
+    assert.equal(added.length, 1, "준비 중 메시지를 먼저 추가");
+    assert.equal(msg.status, "sent");
+    assert.equal(msg.via, "demo");
+    assert.match(msg.text, /데모/);
+    assert.equal(msg.request, "테스트 요청");
+    assert.equal(msg.authorName, p.name);
+  });
+
+  await test("키 없는 AI는 BridgeNeeded와 콜 카드를 준다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const pickle = r.participants.find((x) => x.name === "피크리");
+    let err = null;
+    try {
+      await callAI({ room: r, participant: pickle, settings: { keys: {}, models: {} }, request: "목차 잡아 줘" });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err instanceof BridgeNeeded, "BridgeNeeded여야 합니다");
+    assert.match(err.prompt, /\[요청\]/);
+    assert.match(err.prompt, /목차 잡아 줘/);
+  });
+
+  await test("API 실패도 메시지 + 콜 카드로 남고 다음 호출을 막지 않는다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const p = { ...r.participants[2], provider: "openai", model: "gpt-x" };
+    const runner = createRunner({
+      room: r,
+      settings: { keys: { openai: "sk-x" }, models: {} },
+      signal: null,
+      onAdd: () => {},
+      onUpdate: () => {},
+    });
+    const prev = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    try {
+      const msg = await runner.runOne(p, { request: "x" });
+      assert.equal(msg.status, "error");
+      assert.ok(msg.card, "콜 카드가 붙여야 합니다");
+      assert.match(msg.error, /복붙 브리지/);
+    } finally {
+      globalThis.fetch = prev;
+    }
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
