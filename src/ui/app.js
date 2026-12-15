@@ -180,12 +180,9 @@ function renderCrew() {
     const route = resolveRoute(p, state.settings);
     const dot = route.mode === "api" ? "on" : "warn";
     const providerLabel = PROVIDERS[p.provider]?.label || "복붙 브리지";
-    const statusText =
-      route.mode === "api"
-        ? `${providerLabel} · ${route.model || "기본 모델"}`
-        : route.mode === "demo"
-        ? "데모 응답(연습)"
-        : `${providerLabel} · 콜 카드`;
+    const shortStatus = route.mode === "api" ? "자동 답변" : route.mode === "demo" ? "데모" : "콜 카드";
+    const dotTitle =
+      route.mode === "api" ? `${providerLabel} · ${route.model || "기본 모델"}` : route.reason || providerLabel;
     const roleLine = (p.rolePrompt || "").replace(/\s+/g, " ").slice(0, 46) || "역할 없음";
 
     list.append(
@@ -215,9 +212,9 @@ function renderCrew() {
           ),
           h(
             "span",
-            { class: "c-text", style: "flex:0 0 auto;text-align:right" },
-            h("span", { class: "status-dot " + dot, title: statusText }),
-            h("span", { class: "c-role", text: statusText.slice(0, 18) })
+            { class: "c-side", title: dotTitle },
+            h("span", { class: "status-dot " + dot }),
+            h("span", { class: "c-role", text: shortStatus })
           )
         )
       )
@@ -1535,7 +1532,9 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
   }
 
   openModal({
-    title: `🔗 ${p.name}에게 직접 물어보기`,
+    title: `🔗 ${p.name}에게 직접 물어보기${
+      state0.mode === "plan" ? " · 👑 일 분배" : state0.mode === "summary" ? " · 👑 마지막 정리" : ""
+    }`,
     wide: true,
     body: [
       h("p", {

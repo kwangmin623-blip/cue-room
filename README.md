@@ -10,6 +10,7 @@ AI는 각자 자기 역할로 답하고, **👑 큐 콜러**(팀장 AI)가 누�
 | 앱 (GitHub Pages) | https://kwangmin623-blip.github.io/cue-room/ |
 | 저장소 | https://github.com/kwangmin623-blip/cue-room |
 | 자체 점검 페이지 | https://kwangmin623-blip.github.io/cue-room/tests/ |
+| 화면 미리보기(폰·태블릿) | https://kwangmin623-blip.github.io/cue-room/tests/preview.html |
 
 현재는 **1차 프로토타입(v0.1)** 입니다. 서버 없이 브라우저 안에서만 돌고, 대화는 이 브라우저의 `localStorage`에 저장됩니다.
 
@@ -88,7 +89,7 @@ AI는 각자 자기 역할로 답하고, **👑 큐 콜러**(팀장 AI)가 누�
 | `src/providers/*.js` | AI별 어댑터 (gemini · openai · anthropic · demo) |
 | `src/ui/app.js` | 화면·이벤트·모달 |
 | `src/ui/markdown.js` | AI 답변 마크다운 렌더 (HTML 이스케이프 포함) |
-| `tests/` | `index.html`(브라우저) + `selftest.js`(공용) 자체 점검 |
+| `tests/` | `index.html`(브라우저 점검) · `selftest.js`(공용) · `preview.html`(폰·태블릿 미리보기) |
 | `docs/ARCHITECTURE.md` | 구조·데이터 모델·확장 설계 |
 | `docs/ROADMAP.md` | 2차 정식 서비스 로드맵 |
 

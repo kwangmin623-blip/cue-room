@@ -177,6 +177,7 @@ export function runSelftest() {
     assert.match(card, /\[요청\]/);
     assert.match(card, /도입부 봐 줘/);
     assert.ok(card.length > 200, "카드가 너무 짧습니다");
+    assert.ok(!card.includes("이 이름으로 방에 답한다"), "카드 머리말과 겹치는 자기소개 줄은 뺀다");
   });
 
   /* ── 4. 연결 경로 ─────────────────────────────── */

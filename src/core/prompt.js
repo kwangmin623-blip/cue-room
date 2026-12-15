@@ -125,11 +125,17 @@ export function buildCallCard({ participant, system, user, mode = "answer" }) {
       : mode === "summary"
       ? `큐룸(CUE ROOM) AI 작업실에서 '${participant.name}'가 마지막 정리를 맡았습니다.`
       : `큐룸(CUE ROOM) AI 작업실에서 '${participant.name}' 역할을 맡았습니다.`;
+  // 카드 머리말이 이미 이름을 말하므로, 시스템 프롬프트의 첫 줄(자기 이름 소개)은 빼고 붙입니다.
+  const body = String(system || "")
+    .split("\n")
+    .filter((line, i) => !(i === 0 && line.includes("이 이름으로 방에 답한다")))
+    .join("\n")
+    .trim();
   const tail = [
     "",
     "---",
     "",
     "[안내] 위 내용은 큐룸에서 복사한 프롬프트입니다. 답변 본문만 그대로 출력해 주세요.",
   ].join("\n");
-  return `${head}\n\n${system}\n\n---\n\n${user}${tail}`;
+  return `${head}\n\n${body}\n\n---\n\n${user}${tail}`;
 }
