@@ -2,7 +2,7 @@
  * openai.js — OpenAI Chat Completions API
  * 키: https://platform.openai.com/api-keys
  */
-import { readJson, apiError, ProviderError, withTimeout } from "./http.js";
+import { readJson, apiError, ProviderError, withTimeout, TRUNCATED_NOTE } from "./http.js";
 
 export async function complete({ apiKey, model, system, prompt, signal }) {
   if (!apiKey) throw new ProviderError("OpenAI API 키가 없습니다.");
@@ -29,5 +29,5 @@ export async function complete({ apiKey, model, system, prompt, signal }) {
 
   const text = (data?.choices?.[0]?.message?.content || "").trim();
   if (!text) throw new ProviderError("OpenAI가 빈 답변을 보냈습니다.");
-  return text;
+  return data?.choices?.[0]?.finish_reason === "length" ? text + TRUNCATED_NOTE : text;
 }

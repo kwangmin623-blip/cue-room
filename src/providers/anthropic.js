@@ -3,7 +3,7 @@
  * 브라우저에서 직접 부르려면 anthropic-dangerous-direct-browser-access 헤더가 필요합니다.
  * 키: https://console.anthropic.com/settings/keys
  */
-import { readJson, apiError, ProviderError, withTimeout } from "./http.js";
+import { readJson, apiError, ProviderError, withTimeout, TRUNCATED_NOTE } from "./http.js";
 
 export async function complete({ apiKey, model, system, prompt, signal }) {
   if (!apiKey) throw new ProviderError("Anthropic API 키가 없습니다.");
@@ -18,7 +18,7 @@ export async function complete({ apiKey, model, system, prompt, signal }) {
     },
     body: JSON.stringify({
       model: model || "claude-sonnet-4-5",
-      max_tokens: 2048,
+      max_tokens: 4096,
       system,
       messages: [{ role: "user", content: prompt }],
     }),
@@ -34,5 +34,5 @@ export async function complete({ apiKey, model, system, prompt, signal }) {
     .join("\n")
     .trim();
   if (!text) throw new ProviderError("클로드가 빈 답변을 보냈습니다.");
-  return text;
+  return data?.stop_reason === "max_tokens" ? text + TRUNCATED_NOTE : text;
 }

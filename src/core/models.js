@@ -8,7 +8,7 @@
 
 import { uid, nowIso } from "./id.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const MAX_PARTICIPANTS = 12;
 export const MAX_CONTEXT_CHARS = 7000;
 
@@ -201,6 +201,7 @@ export function createMessage({
   targets = [],
   canBridge = false,
   roundStatus = null,
+  contextExcludeIds = [],
 } = {}) {
   return {
     id: uid("m"),
@@ -225,6 +226,8 @@ export function createMessage({
     canBridge,
     // 큐 콜러 일 분배 메시지만: 'waiting'(분배 대기·이어서 진행 가능) | 'done'
     roundStatus,
+    // 프롬프트의 대화 기록에서 뺀 메시지(요청·분배와 겹치는 것). 카드를 다시 만들 때 같게 쓰려고 남깁니다.
+    contextExcludeIds,
     createdAt: nowIso(),
   };
 }
@@ -321,6 +324,7 @@ export function normalizeMessage(m) {
     // v1 저장본: 카드 글이 있었거나 브리지 대기였으면 콜 카드로 받을 수 있는 메시지
     canBridge: typeof m.canBridge === "boolean" ? m.canBridge : Boolean(m.card) || m.status === "bridge",
     roundStatus: ["waiting", "done"].includes(m.roundStatus) ? m.roundStatus : null,
+    contextExcludeIds: Array.isArray(m.contextExcludeIds) ? m.contextExcludeIds.filter((x) => typeof x === "string") : [],
     createdAt: m.createdAt || nowIso(),
   };
 }
@@ -329,5 +333,6 @@ export function normalizeMessage(m) {
 export const humans = (room) => room.participants.filter((p) => p.kind === "human");
 export const ais = (room) => room.participants.filter((p) => p.kind === "ai");
 export const activeAis = (room) => ais(room).filter((p) => p.enabled);
-export const leadAi = (room) => ais(room).find((p) => p.isLead) || null;
+/** 👑 큐 콜러. 꺼 둔(enabled=false) AI는 큐 콜러로 부르지 않습니다. */
+export const leadAi = (room) => ais(room).find((p) => p.isLead && p.enabled) || null;
 export const findParticipant = (room, id) => room.participants.find((p) => p.id === id) || null;
