@@ -8,7 +8,7 @@ import * as gemini from "./gemini.js";
 import * as openai from "./openai.js";
 import * as anthropic from "./anthropic.js";
 import * as demo from "./demo.js";
-import { ProviderError } from "./http.js";
+import { ProviderError, TIMEOUT_MS } from "./http.js";
 
 export const ADAPTERS = {
   gemini: gemini.complete,
@@ -24,6 +24,12 @@ export async function callAdapter(providerId, opts) {
     return await fn(opts);
   } catch (err) {
     if (err instanceof ProviderError || err?.name === "AbortError") throw err;
+    if (err?.name === "TimeoutError") {
+      throw new ProviderError(
+        `${Math.round(TIMEOUT_MS / 1000)}초 안에 답이 오지 않아 멈췄습니다. 잠시 뒤 다시 시도하거나 요청을 짧게 나눠 보세요.`,
+        { provider: providerId }
+      );
+    }
     const message =
       err instanceof TypeError
         ? "네트워크 연결이 막혔습니다. (브라우저 CORS 또는 오프라인) 복붙 브리지를 써 보세요."

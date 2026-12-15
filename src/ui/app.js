@@ -32,9 +32,9 @@ import {
   otherTabRunning,
   serializeState,
 } from "../core/repository.js";
-import { parseMentions, stripMentions } from "../core/mentions.js";
+import { parseMentions, reservedNameReason, stripMentions } from "../core/mentions.js";
 import { cardForMessage, createRunner, preparePrompts, resolveRoute } from "../core/engine.js";
-import { roomToMarkdown, roomToPlainText, providerSummary } from "../core/export.js";
+import { roomToMarkdown, providerSummary } from "../core/export.js";
 import { dateLabel, fullLabel, relativeLabel, timeLabel } from "../core/time.js";
 import { mdToHtml } from "./markdown.js";
 import { autoGrow, clear, copyText, downloadText, h, qs, safeFilename } from "./dom.js";
@@ -46,9 +46,9 @@ let state = repo.load();
 const ui = {
   busy: false,
   abort: null,
-  bridge: null,
   menuOpen: false,
-  modalCleanup: null,
+  // 모달을 닫으면 포커스를 돌려줄 요소
+  modalReturnFocus: null,
   saveFailed: false,
   // 여러 탭: 다른 탭이 저장한 변경을 아직 합치지 않았으면 true
   externalPending: false,
@@ -373,6 +373,28 @@ function renderTranscript() {
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
+/* 답을 받는 동안에는 대화 전체를 다시 그리지 않고 그 메시지 하나만 바꿉니다(긴 대화에서 버벅임 방지). */
+const isNearBottom = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+
+function appendMessageEl(m, r) {
+  const inner = $("#transcript .transcript-inner");
+  if (r !== room() || !inner || inner.querySelector(".empty-room")) return renderTranscript();
+  const box = $("#transcript");
+  const near = isNearBottom(box);
+  inner.append(renderMessage(m, r));
+  if (near) box.scrollTop = box.scrollHeight;
+}
+
+function updateMessageEl(m, r) {
+  if (r !== room()) return;
+  const box = $("#transcript");
+  const old = box.querySelector(`[data-msg-id="${CSS.escape(m.id)}"]`);
+  if (!old) return renderTranscript();
+  const near = isNearBottom(box);
+  old.replaceWith(renderMessage(m, r));
+  if (near) box.scrollTop = box.scrollHeight;
+}
+
 function renderEmptyRoom() {
   const tips = [
     ["@피크리 이번 주 블로그 주제 5개 뽑아 줘", "한 명만 부르기"],
@@ -425,7 +447,7 @@ function messageBadges(m) {
 
 function renderMessage(m, r) {
   if (m.kind === "system") {
-    return h("div", { class: "msg-system" }, h("span", { text: m.text }));
+    return h("div", { class: "msg-system", dataset: { msgId: m.id } }, h("span", { text: m.text }));
   }
 
   const isMe = m.kind === "text";
@@ -644,7 +666,8 @@ function bindEvents() {
   fitPlaceholder();
   window.addEventListener("resize", fitPlaceholder);
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    // 한글 조합 중 Enter(사파리는 isComposing 대신 keyCode 229로 알려 줌)는 전송하지 않습니다.
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       handleSend();
     }
@@ -688,6 +711,7 @@ function bindEvents() {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       if ($("#modal-root").hidden) handleSend();
     }
+    if (e.key === "Tab" && !$("#modal-root").hidden) trapModalFocus(e);
   });
 
   window.addEventListener("storage", onStorageEvent);
@@ -763,7 +787,7 @@ function handleSend() {
     return;
   }
 
-  addUserMessage(text);
+  const userMsg = addUserMessage(text);
   input.value = "";
   autoGrow(input);
 
@@ -777,7 +801,8 @@ function handleSend() {
     return;
   }
   const request = stripMentions(text, r.participants) || text;
-  runAnswers({ request, targets });
+  // 내 글은 [요청]으로 따로 들어가므로 대화 기록에서는 뺍니다.
+  runAnswers({ request, targets, excludeIds: userMsg ? [userMsg.id] : [] });
 }
 
 function handleLead() {
@@ -788,7 +813,12 @@ function handleLead() {
     return;
   }
   if (!leadAi(r)) {
-    toast("이 방에 👑 큐 콜러로 지정된 AI가 없습니다. 참가자를 눌러 지정해 주세요.");
+    const off = ais(r).find((p) => p.isLead && !p.enabled);
+    toast(
+      off
+        ? `👑 큐 콜러(${off.name})가 꺼져 있습니다. 참가자에서 켜 주세요.`
+        : "이 방에 👑 큐 콜러로 지정된 AI가 없습니다. 참가자를 눌러 지정해 주세요."
+    );
     return;
   }
   const input = $("#composer-input");
@@ -808,10 +838,10 @@ function handleLead() {
     }
   }
 
-  if (text) addUserMessage(text);
+  const userMsg = text ? addUserMessage(text) : null;
   input.value = "";
   autoGrow(input);
-  runLeadRound(text || "지금까지 대화를 하나의 결론으로 정리해 주세요.");
+  runLeadRound(text || "지금까지 대화를 하나의 결론으로 정리해 주세요.", userMsg ? [userMsg.id] : []);
 }
 
 function latestWaitingPlan(r) {
@@ -833,19 +863,29 @@ function setBusy(busy) {
     : "Enter 전송 · Shift+Enter 줄바꿈 · @이름 호출 · 👑 큐 콜러 정리";
 }
 
-function makeRunner(r) {
+function makeRunner(r, { insertAt = null } = {}) {
+  let at = insertAt;
   return createRunner({
     room: r,
     settings: state.settings,
     signal: ui.abort.signal,
     onAdd: (m) => {
-      r.messages.push(m);
+      // '다시 시도'는 원래 자리에 다시 받습니다(첫 메시지만).
+      let appended = true;
+      if (at !== null && at >= 0 && at <= r.messages.length) {
+        r.messages.splice(at, 0, m);
+        appended = at === r.messages.length - 1;
+        at = null;
+      } else {
+        r.messages.push(m);
+      }
       touchRoom(r);
-      renderTranscript();
+      if (appended) appendMessageEl(m, r);
+      else renderTranscript();
     },
-    onUpdate: () => {
+    onUpdate: (m) => {
       touchRoom(r);
-      renderTranscript();
+      updateMessageEl(m, r);
     },
   });
 }
@@ -853,13 +893,13 @@ function makeRunner(r) {
 const aborted = () => Boolean(ui.abort?.signal.aborted);
 
 /** 한 번의 실행(답 받기)을 감쌉니다: 바쁨 표시 · 멈추기 · 다른 탭 신호 · 끝난 뒤 저장 */
-async function withRun(r, fn) {
+async function withRun(r, fn, runnerOpts = {}) {
   ui.abort = new AbortController();
   ui.runningRoomId = r.id;
   setBusy(true);
   startHeartbeat();
   try {
-    await fn(makeRunner(r));
+    await fn(makeRunner(r, runnerOpts));
   } finally {
     setBusy(false);
     ui.abort = null;
@@ -873,7 +913,7 @@ async function withRun(r, fn) {
   }
 }
 
-async function runAnswers({ request, targets, planText = "" }) {
+async function runAnswers({ request, targets, planText = "", excludeIds = [] }) {
   const r = room();
   if (!r) return;
   if (ui.busy || targets.length === 0) return;
@@ -882,7 +922,7 @@ async function runAnswers({ request, targets, planText = "" }) {
     const finished = [];
     for (const target of targets) {
       if (aborted()) break;
-      finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
+      finished.push(await runner.runOne(target, { request, mode: "answer", planText, excludeIds }));
     }
     if (!aborted()) maybeOpenBridge(finished);
   });
@@ -893,7 +933,7 @@ async function runAnswers({ request, targets, planText = "" }) {
  * 분배를 바로 받지 못하면(콜 카드·오류·멈춤) 분배 메시지를 '대기'로 두고 멈춥니다.
  * 콜 카드로 분배를 올리거나 '이어서 진행'을 누르면 같은 요청으로 ②·③을 이어 갑니다.
  */
-async function runLeadRound(request) {
+async function runLeadRound(request, excludeIds = []) {
   const r = room();
   const lead = r ? leadAi(r) : null;
   if (!r || !lead || ui.busy) return;
@@ -907,6 +947,7 @@ async function runLeadRound(request) {
       request,
       mode: "plan",
       targets: targets.map((t) => t.name),
+      excludeIds,
     });
 
     if (planMsg.status === "sent" && planMsg.text) {
@@ -936,13 +977,16 @@ async function runLeadRound(request) {
 async function runRoundRest(runner, r, lead, planMsg) {
   const planText = planMsg.status === "sent" ? planMsg.text : "";
   const request = planMsg.request || "";
+  const base = planMsg.contextExcludeIds || [];
+  // 분배문은 [큐 콜러의 분배]로 따로 들어가므로 답변 프롬프트의 대화 기록에서는 뺍니다.
+  const answerExclude = planText ? [...base, planMsg.id] : base;
   const targets = activeAis(r).filter((p) => p.id !== lead.id);
   const finished = [];
   for (const target of targets) {
     if (aborted()) return finished;
-    finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
+    finished.push(await runner.runOne(target, { request, mode: "answer", planText, excludeIds: answerExclude }));
   }
-  if (!aborted()) finished.push(await runner.runOne(lead, { request, mode: "summary" }));
+  if (!aborted()) finished.push(await runner.runOne(lead, { request, mode: "summary", excludeIds: base }));
   return finished;
 }
 
@@ -969,6 +1013,12 @@ function maybeOpenBridge(messages) {
   if (state.settings.autoOpenBridge === false) return;
   const first = (messages || []).find((m) => m.status === "bridge");
   if (!first) return;
+  // 답을 받는 사이 다른 방으로 옮겼으면, 엉뚱한 방에서 카드를 열지 않고 알려만 줍니다.
+  if (first.roomId && first.roomId !== state.currentRoomId) {
+    const where = state.rooms.find((x) => x.id === first.roomId);
+    toast(`'${where?.title || "다른 방"}'에서 콜 카드가 기다리고 있습니다.`);
+    return;
+  }
   openBridge({
     participantId: first.authorId,
     msgId: first.id,
@@ -984,6 +1034,7 @@ function retryMessage(msg) {
   if (ui.busy) return toast("아직 답변을 받는 중입니다.");
 
   const wasWaitingPlan = msg.role === "plan" && msg.roundStatus === "waiting";
+  const at = r.messages.findIndex((m) => m.id === msg.id);
   r.messages = r.messages.filter((m) => m.id !== msg.id);
   ui.deletedMessageIds.add(msg.id);
   touchRoom(r);
@@ -996,6 +1047,7 @@ function retryMessage(msg) {
       mode,
       planText: msg.planText || "",
       targets: msg.targets || [],
+      excludeIds: msg.contextExcludeIds || [],
     });
     // 기다리던 일 분배를 다시 받았으면 라운드를 이어 갑니다.
     if (wasWaitingPlan) {
@@ -1011,7 +1063,7 @@ function retryMessage(msg) {
       renderTranscript();
     }
     if (!aborted()) maybeOpenBridge([retried]);
-  });
+  }, { insertAt: at });
 }
 
 function addSystemMessage(text, r = room()) {
@@ -1158,6 +1210,11 @@ function renameRoom(r) {
 
 /* ── 모달 ───────────────────────────────────────────── */
 function openModal({ title, body = [], foot = [], wide = false }) {
+  // 모달 위에 모달을 열 때(확인 창 등)는 처음 연 쪽의 포커스를 유지합니다.
+  if ($("#modal-root").hidden) {
+    const active = document.activeElement;
+    ui.modalReturnFocus = active && active !== document.body ? active : null;
+  }
   $("#modal-title").textContent = title;
   const bodyEl = clear($("#modal-body"));
   bodyEl.append(...body.filter(Boolean));
@@ -1172,13 +1229,33 @@ function openModal({ title, body = [], foot = [], wide = false }) {
   }, 40);
 }
 
+/** 모달이 열려 있는 동안 Tab 포커스가 뒤쪽 화면으로 빠져나가지 않게 합니다. */
+function trapModalFocus(e) {
+  const modal = $("#modal-root .modal");
+  const items = [
+    ...modal.querySelectorAll(
+      'button:not([disabled]), input:not([type="hidden"]):not([hidden]), textarea, select, [tabindex]:not([tabindex="-1"])'
+    ),
+  ].filter((el) => el.offsetParent !== null || el === document.activeElement);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const inside = modal.contains(document.activeElement);
+  if (e.shiftKey && (document.activeElement === first || !inside)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 function closeModal() {
   $("#modal-root").hidden = true;
   document.body.style.overflow = "";
-  if (typeof ui.modalCleanup === "function") {
-    ui.modalCleanup();
-    ui.modalCleanup = null;
-  }
+  const back = ui.modalReturnFocus;
+  ui.modalReturnFocus = null;
+  if (back && document.contains(back) && typeof back.focus === "function") back.focus();
   syncFromOtherTab();
 }
 
@@ -1535,7 +1612,11 @@ function openParticipantEditor(participantId) {
         onclick: () => {
           const name = nameInput.value.trim();
           if (!name) return toast("이름을 입력해 주세요.");
-          if (r.participants.some((x) => x.id !== p.id && x.name === name)) return toast("같은 이름이 이미 있습니다.");
+          if (r.participants.some((x) => x.id !== p.id && x.name.toLowerCase() === name.toLowerCase())) {
+            return toast("같은 이름이 이미 있습니다.");
+          }
+          const reserved = reservedNameReason(name, r.participants, p.id);
+          if (reserved) return toast(reserved);
           Object.assign(p, {
             name,
             emoji: emojiInput.value.trim() || "🤖",
@@ -1876,7 +1957,6 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
     mode,
     prompt: "",
   };
-  ui.bridge = { participantId, msgId, state: state0 };
 
   const promptArea = h("textarea", { class: "textarea mono", rows: "10", readonly: true });
   const answerArea = h("textarea", {
