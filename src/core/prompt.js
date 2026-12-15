@@ -1,0 +1,135 @@
+/**
+ * prompt.js — AI에게 보낼 글 조립
+ *
+ * 1) 시스템 프롬프트 = 참가자의 역할 + 작업실 공통 규칙
+ * 2) 사용자 프롬프트 = 요청 + 지금까지 대화(+ 큐 콜러의 분배)
+ * 3) 콜 카드 = 외부 AI 앱에 그대로 붙여 넣는 한 덩어리 글
+ */
+
+export const WORKSPACE_RULES = [
+  "너는 '큐룸(CUE ROOM)'이라는 AI 작업실의 참가자다. 광민 님과 여러 AI가 한 방에서 일을 나눠 한다.",
+  "한국어로 답한다. 인사·서론·자기소개 없이 바로 본론을 쓴다.",
+  "네가 맡은 역할 범위에서만 답한다. 다른 참가자가 맡은 부분은 필요할 때만 짧게 언급한다.",
+  "모르는 것은 모른다고 말하고, 추측은 '추측'이라고 표시한다. 확인하지 못한 사실을 확인한 것처럼 쓰지 않는다.",
+  "결과물은 그대로 복사해 쓸 수 있는 형태로 준다. 제목·목차·문장이면 문장 그대로 쓴다.",
+  "답은 보통 300~700자. 길게 늘어놓지 않는다. 더 필요하면 마지막에 '더 필요하면 말해 줘' 대신 다음 확인거리를 한 줄 적는다.",
+].join("\n- ");
+
+const LEAD_RULES =
+  "너는 이 방의 '큐 콜러(팀장 AI)'다. 공연에서 큐 사인을 외치듯, 누가 언제 답할지 순서를 잡고 마지막에 하나로 정리한다. " +
+  "AI들이 한꺼번에 떠들지 않게 하고, 겹치는 일은 한 명에게만 맡긴다.";
+
+export function buildSystemPrompt(participant, room) {
+  const lines = [];
+  lines.push(`너는 '${participant.name}'다. 이 이름으로 방에 답한다.`);
+  if (participant.rolePrompt) lines.push(participant.rolePrompt.trim());
+  lines.push("");
+  lines.push("[작업실 공통 규칙]");
+  lines.push(`- ${WORKSPACE_RULES}`);
+  if (participant.isLead) {
+    lines.push("");
+    lines.push(`[큐 콜러] ${LEAD_RULES}`);
+  }
+  const others = room.participants
+    .filter((p) => p.kind === "ai" && p.id !== participant.id && p.enabled)
+    .map((p) => p.name);
+  if (others.length) {
+    lines.push("");
+    lines.push(`[같이 일하는 AI] ${others.join(", ")} — 겹치지 않게 네 몫에 집중해라.`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 지금까지 대화를 글자 수 안에서 잘라 옵니다.
+ * @returns {string}
+ */
+export function buildTranscript(room, { maxChars = 7000, excludeIds = [] } = {}) {
+  const usable = (room.messages || []).filter(
+    (m) =>
+      m.kind !== "system" &&
+      m.status === "sent" &&
+      m.text &&
+      !excludeIds.includes(m.id)
+  );
+  const picked = [];
+  let total = 0;
+  for (let i = usable.length - 1; i >= 0; i -= 1) {
+    const m = usable[i];
+    const line = `[${m.authorName}] ${m.text}`;
+    if (total + line.length > maxChars && picked.length > 0) break;
+    picked.unshift(line);
+    total += line.length + 1;
+  }
+  if (!picked.length) return "(아직 대화 없음)";
+  const skipped = usable.length - picked.length;
+  return (skipped > 0 ? `(앞선 대화 ${skipped}개는 길이 때문에 생략)\n` : "") + picked.join("\n");
+}
+
+const OUTPUT_PLAN = [
+  "[출력 형식]",
+  "① 각 AI에게 맡길 일 — 이름: 맡길 일 한 줄",
+  "② 내가(큐 콜러) 직접 할 정리 — 한 줄",
+  "③ 답할 순서 — 이름 → 이름",
+  "맡길 AI는 아래 목록에 있는 이름만 쓴다. 일이 하나면 나누지 말고 그 한 명에게만 맡긴다.",
+].join("\n");
+
+const OUTPUT_SUMMARY = [
+  "[출력 형식]",
+  "## 결론",
+  "두세 문장으로 결론.",
+  "## 참가자별로 나온 것",
+  "- 이름: 한 줄 요약",
+  "## 다음 할 일",
+  "- [ ] 바로 할 수 있는 일",
+  "## 남은 확인",
+  "- 확인이 필요한 것 (없으면 '없음')",
+  "새 아이디어를 만들지 말고, 이미 나온 답만 묶는다.",
+].join("\n");
+
+/**
+ * @param {object} opts
+ * @param {'answer'|'plan'|'summary'} opts.mode
+ */
+export function buildUserPrompt({
+  mode = "answer",
+  request,
+  transcript,
+  planText = "",
+  targets = [],
+} = {}) {
+  const blocks = [];
+  blocks.push(`[요청]\n${(request || "").trim() || "(요청 없음)"}`);
+
+  if (mode === "plan") {
+    blocks.push(`[이 방의 AI]\n${targets.length ? targets.join(", ") : "(나 혼자)"}`);
+  }
+  if (transcript) blocks.push(`[지금까지 대화]\n${transcript}`);
+  if (mode === "answer" && planText) {
+    blocks.push(`[큐 콜러의 분배]\n${planText}\n위 분배에서 네가 맡은 부분만 답해라.`);
+  }
+  if (mode === "plan") {
+    blocks.push(`[일 분배 지시]\n이 요청을 참가자별로 나눠라. 겹치는 일은 만들지 않는다.\n${OUTPUT_PLAN}`);
+  }
+  if (mode === "summary") {
+    blocks.push(`[정리 지시]\n지금까지 나온 답을 하나의 결론으로 묶어라.\n${OUTPUT_SUMMARY}`);
+  }
+  return blocks.join("\n\n");
+}
+
+/** 외부 AI 앱에 붙여 넣을 콜 카드 */
+export function buildCallCard({ participant, system, user, mode = "answer" }) {
+  const head =
+    mode === "plan"
+      ? `큐룸(CUE ROOM) AI 작업실에서 '${participant.name}'가 큐 콜러로서 일을 나눌 차례입니다.`
+      : mode === "summary"
+      ? `큐룸(CUE ROOM) AI 작업실에서 '${participant.name}'가 마지막 정리를 맡았습니다.`
+      : `큐룸(CUE ROOM) AI 작업실에서 '${participant.name}' 역할을 맡았습니다.`;
+  const tail = [
+    "",
+    "---",
+    "",
+    "[안내] 위 내용은 큐룸에서 복사한 프롬프트입니다. 답변 본문만 그대로 출력해 주세요.",
+  ].join("\n");
+  return `${head}\n\n${system}\n\n---\n\n${user}${tail}`;
+}

@@ -1,0 +1,12 @@
+{
+  "name": "cue-room",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "큐룸(CUE ROOM) — 한 방에 모인 AI들, 큐 사인 한 번에 정리까지. 광민 님의 AI 작업실.",
+  "scripts": {
+    "test": "node scripts/selftest.mjs",
+    "serve": "python3 -m http.server 8080"
+  },
+  "license": "MIT"
+}

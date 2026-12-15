@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# 편집기
+.vscode/
+.idea/
+
+# 백업·임시 파일
+*.json.bak
+cue-room-backup-*.json
+*.log
+
+# 로컬 서버 캐시
+__pycache__/

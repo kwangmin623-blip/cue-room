@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>큐룸 자체 점검</title>
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="../assets/styles.css" />
+<style>
+  html, body { overflow: auto; height: auto; }
+  .testwrap { max-width: 780px; margin: 0 auto; padding: 40px 20px 80px; }
+  .testwrap h1 { font-size: 22px; margin-bottom: 6px; }
+  .testwrap .lead { color: var(--muted); font-size: 13.5px; margin-bottom: 22px; }
+  .summary { font-size: 15px; font-weight: 700; padding: 12px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); margin-bottom: 18px; }
+  .summary.ok { color: var(--ok); border-color: rgba(110,231,168,.3); }
+  .summary.bad { color: var(--danger); border-color: rgba(242,119,122,.35); }
+  .grp { margin: 18px 0 6px; font-size: 13px; font-weight: 700; color: var(--muted); }
+  .case { font-size: 13.5px; padding: 3px 0; display: flex; gap: 8px; }
+  .case .mark { width: 16px; flex: none; }
+  .case.pass .mark { color: var(--ok); }
+  .case.fail { color: var(--danger); }
+  .case .why { color: var(--muted); font-size: 12px; display: block; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="testwrap">
+  <h1>🎛️ 큐룸 자체 점검</h1>
+  <p class="lead">모델·@멘션·프롬프트·연결 경로·내보내기·마크다운·저장 보정을 확인합니다. · <a href="../index.html">큐룸으로 돌아가기</a></p>
+  <div class="summary" id="summary">검사하는 중…</div>
+  <div id="out"></div>
+</div>
+<script type="module">
+  import { runSelftest } from "./selftest.js";
+
+  const summary = document.getElementById("summary");
+  const out = document.getElementById("out");
+
+  try {
+    const { results, passed, failed } = runSelftest();
+    summary.textContent = `${passed}개 통과 · ${failed}개 실패`;
+    summary.classList.add(failed ? "bad" : "ok");
+    document.title = `${failed ? "✗" : "✓"} 큐룸 자체 점검 (${passed}/${passed + failed})`;
+
+    let list = null;
+    for (const item of results) {
+      if (item.type === "group") {
+        list = document.createElement("div");
+        const head = document.createElement("div");
+        head.className = "grp";
+        head.textContent = item.name;
+        out.append(head, list);
+        continue;
+      }
+      const row = document.createElement("div");
+      row.className = `case ${item.type}`;
+      row.innerHTML = `<span class="mark">${item.type === "pass" ? "✓" : "✗"}</span><span>${item.name}${
+        item.message ? `<span class="why">${item.message}</span>` : ""
+      }</span>`;
+      (list || out).append(row);
+    }
+  } catch (err) {
+    summary.textContent = `검사를 시작하지 못했습니다: ${err.message}`;
+    summary.classList.add("bad");
+    console.error(err);
+  }
+</script>
+</body>
+</html>

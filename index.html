@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>큐룸 — 광민 님의 AI 작업실</title>
+<meta name="description" content="블로그 기획, 유튜브 대본, 글 교정을 피크리·말랑이·클로드·챗GPT·제미나이와 한 방에서. AI는 각자 답하고, 큐 콜러가 순서를 잡고 정리합니다." />
+<meta name="theme-color" content="#0f1115" />
+<meta property="og:title" content="큐룸 — 광민 님의 AI 작업실" />
+<meta property="og:description" content="한 방에 모인 AI들, 큐 사인 한 번에 정리까지." />
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="assets/styles.css" />
+</head>
+<body>
+<a class="skip-link" href="#composer-input">입력창으로 건너뛰기</a>
+
+<div class="app" id="app">
+  <!-- ── 좌: 방 목록 ─────────────────────────────── -->
+  <aside class="sidebar" id="sidebar" aria-label="방 목록">
+    <div class="sidebar-head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">🎛️</span>
+        <div class="brand-text">
+          <strong>큐룸</strong>
+          <span>CUE ROOM</span>
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-sm sidebar-close" id="btn-sidebar-close" aria-label="방 목록 닫기">✕</button>
+    </div>
+
+    <div class="sidebar-body">
+      <div class="sidebar-label">
+        <span>내 방</span>
+        <button class="btn btn-ghost btn-xs" id="btn-new-room" title="새 방 만들기">＋ 새 방</button>
+      </div>
+      <ul class="room-list" id="room-list"></ul>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="me-line">
+        <span class="avatar avatar-me" id="me-avatar">광</span>
+        <div class="me-text">
+          <strong id="me-name">광민</strong>
+          <span id="me-sub">혼자 쓰는 작업실</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-settings" title="설정">⚙️</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ── 가운데: 대화 ─────────────────────────────── -->
+  <div class="stage">
+    <header class="topbar">
+      <button class="icon-btn sidebar-toggle" id="btn-sidebar-open" aria-label="방 목록 열기">☰</button>
+      <div class="room-head">
+        <h1 class="room-title" id="room-title">방을 불러오는 중…</h1>
+        <p class="room-sub" id="room-sub"></p>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn btn-ghost btn-sm crew-toggle" id="btn-crew" aria-expanded="false">👥 <span id="crew-count">0</span></button>
+        <button class="btn btn-ghost btn-sm" id="btn-room-menu" aria-haspopup="menu" aria-expanded="false" title="방 메뉴">⋯</button>
+      </div>
+    </header>
+
+    <div class="progress-bar" id="progress" hidden><span></span></div>
+
+    <main class="transcript" id="transcript" aria-live="polite" aria-label="대화 내용"></main>
+
+    <footer class="composer" id="composer">
+      <div class="mention-bar" id="mention-bar"></div>
+      <div class="composer-box">
+        <label class="sr-only" for="composer-input">메시지 입력</label>
+        <textarea id="composer-input" rows="1" placeholder="무엇을 시킬까요?  @이름 으로 AI를 부르고, 그냥 보내면 대화만 남습니다." autocomplete="off"></textarea>
+        <div class="composer-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-lead" title="큐 콜러(팀장 AI)가 일을 나누고 마지막에 정리합니다">👑 큐 콜러</button>
+          <button class="btn btn-primary" id="btn-send" title="Enter 전송 / Shift+Enter 줄바꿈">보내기</button>
+        </div>
+      </div>
+      <div class="composer-hint">
+        <span id="composer-hint-text">Enter 전송 · Shift+Enter 줄바꿈</span>
+        <button class="btn btn-ghost btn-xs" id="btn-stop" hidden>■ 멈추기</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ── 우: 참가자 ───────────────────────────────── -->
+  <aside class="crew" id="crew" aria-label="참가자">
+    <div class="crew-head">
+      <h2>참가자 <span class="muted" id="crew-limit"></span></h2>
+      <button class="btn btn-ghost btn-sm crew-close" id="btn-crew-close" aria-label="참가자 닫기">✕</button>
+    </div>
+    <p class="crew-note">👑 는 큐 콜러(팀장 AI). 이 방의 순서를 잡고 마지막에 정리합니다.</p>
+    <ul class="crew-list" id="crew-list"></ul>
+    <div class="crew-actions">
+      <button class="btn btn-outline btn-sm" id="btn-add-ai">＋ AI 부르기</button>
+      <button class="btn btn-ghost btn-sm" id="btn-add-human" title="2차 정식 서비스에서 초대 링크로 연결됩니다">＋ 사람</button>
+    </div>
+  </aside>
+
+  <div class="scrim" id="scrim" hidden></div>
+</div>
+
+<!-- ── 방 메뉴 ─────────────────────────────────────── -->
+<div class="menu" id="room-menu" role="menu" hidden>
+  <button role="menuitem" data-action="rename">방 이름 바꾸기</button>
+  <button role="menuitem" data-action="export-md">대화 내보내기 (.md)</button>
+  <button role="menuitem" data-action="copy-all">대화 전체 복사</button>
+  <button role="menuitem" data-action="copy-link">이 방 링크 복사</button>
+  <hr />
+  <button role="menuitem" data-action="delete" class="danger">이 방 삭제</button>
+</div>
+
+<!-- ── 모달들 ─────────────────────────────────────── -->
+<div class="modal-root" id="modal-root" hidden>
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-head">
+      <h2 id="modal-title">제목</h2>
+      <button class="icon-btn" data-close="1" aria-label="닫기">✕</button>
+    </header>
+    <div class="modal-body" id="modal-body"></div>
+    <footer class="modal-foot" id="modal-foot"></footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script type="module" src="src/ui/app.js"></script>
+</body>
+</html>

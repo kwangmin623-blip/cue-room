@@ -1,0 +1,146 @@
+/**
+ * engine.js — 한 번의 "큐"가 어떻게 흘러가는지
+ *
+ *  · resolveRoute   : 이 AI를 지금 API로 부를 수 있는지, 복붙 브리지로 가야 하는지 판단
+ *  · callAI         : 프롬프트를 만들고 어댑터를 부름 (실패 시에도 콜 카드를 붙여 준다)
+ *  · createRunner   : 대화에 '답변 준비 중' 메시지를 만들고 결과로 채우는 실행기
+ *
+ * 화면(UI)은 이 파일을 부르기만 하고, 어떤 AI를 어떤 순서로 부를지는 UI가 정합니다.
+ */
+
+import { MAX_CONTEXT_CHARS, PROVIDERS, createMessage } from "./models.js";
+import { buildSystemPrompt, buildUserPrompt, buildTranscript, buildCallCard } from "./prompt.js";
+import { BridgeNeeded, ProviderError } from "./providers/http.js";
+import { callAdapter } from "./providers/index.js";
+
+/** 이 AI를 어떻게 부를 수 있는지 */
+export function resolveRoute(participant, settings) {
+  const providerId = participant.provider || "bridge";
+  const meta = PROVIDERS[providerId] || PROVIDERS.bridge;
+  const model = (participant.model || settings?.models?.[providerId] || meta.defaultModel || "").trim();
+
+  if (providerId === "demo") return { mode: "demo", providerId, model: "" };
+  if (!meta.needsKey) {
+    return {
+      mode: "bridge",
+      providerId,
+      model: "",
+      reason: `${meta.label}는 이 앱에서 자동으로 답하지 않습니다. 콜 카드를 복사해 그 AI 앱에 붙여 넣어 주세요.`,
+    };
+  }
+  const key = (settings?.keys?.[providerId] || "").trim();
+  if (!key) {
+    return {
+      mode: "bridge",
+      providerId,
+      model,
+      reason: `${meta.label} 키가 없습니다. 설정에서 키를 넣거나 콜 카드로 부를 수 있습니다.`,
+    };
+  }
+  return { mode: "api", providerId, key, model: model || meta.defaultModel };
+}
+
+export function preparePrompts({ room, participant, request, mode = "answer", planText = "", targets = [] }) {
+  const system = buildSystemPrompt(participant, room);
+  const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS });
+  const user = buildUserPrompt({ mode, request, transcript, planText, targets });
+  const card = buildCallCard({ participant, system, user, mode });
+  return { system, user, card };
+}
+
+/**
+ * @returns {Promise<{text:string, via:'api'|'demo', provider:string}>}
+ * @throws {BridgeNeeded|ProviderError}
+ */
+export async function callAI({
+  room,
+  participant,
+  settings,
+  request,
+  mode = "answer",
+  planText = "",
+  targets = [],
+  signal,
+}) {
+  const route = resolveRoute(participant, settings);
+  const { system, user, card } = preparePrompts({ room, participant, request, mode, planText, targets });
+
+  if (route.mode === "bridge") throw new BridgeNeeded(route.reason, card);
+
+  try {
+    const text = await callAdapter(route.providerId, {
+      apiKey: route.key,
+      model: route.model,
+      system,
+      prompt: user,
+      signal,
+      participant,
+    });
+    return { text: String(text || "").trim(), via: route.mode === "demo" ? "demo" : "api", provider: route.providerId };
+  } catch (err) {
+    if (err instanceof BridgeNeeded) throw err;
+    if (err?.name === "AbortError") throw err;
+    const wrapped =
+      err instanceof ProviderError ? err : new ProviderError(err?.message || "알 수 없는 오류", { provider: route.providerId });
+    wrapped.card = card; // API가 실패해도 복붙으로 답을 받을 수 있게
+    throw wrapped;
+  }
+}
+
+/**
+ * 실행기. 대화에 메시지를 추가하고 상태를 바꿉니다.
+ */
+export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
+  const stopped = () => Boolean(signal?.aborted);
+
+  async function runOne(participant, { request, mode = "answer", planText = "", targets = [] }) {
+    const message = createMessage({
+      roomId: room.id,
+      authorId: participant.id,
+      authorName: participant.name,
+      authorEmoji: participant.emoji,
+      kind: "ai",
+      status: "pending",
+      provider: participant.provider,
+      role: mode === "plan" ? "plan" : mode === "summary" ? "summary" : null,
+    });
+    // '다시 시도'를 위해 이 답을 만들 때 쓴 요청을 남겨 둡니다.
+    message.request = request;
+    message.mode = mode;
+    message.planText = planText;
+    message.targets = targets;
+    onAdd(message);
+    const patch = (fields) => {
+      Object.assign(message, fields);
+      onUpdate(message);
+    };
+
+    if (stopped()) {
+      patch({ status: "error", error: "멈췄습니다." });
+      return message;
+    }
+
+    try {
+      const result = await callAI({ room, participant, settings, request, mode, planText, targets, signal });
+      patch({
+        text: result.text,
+        status: "sent",
+        via: result.via,
+        provider: result.provider,
+        error: null,
+        card: null,
+      });
+    } catch (err) {
+      if (err instanceof BridgeNeeded) {
+        patch({ status: "bridge", error: err.message, card: err.prompt });
+      } else if (err?.name === "AbortError") {
+        patch({ status: "error", error: "멈췄습니다.", card: err.card || null });
+      } else {
+        patch({ status: "error", error: err?.message || "알 수 없는 오류", card: err?.card || null });
+      }
+    }
+    return message;
+  }
+
+  return { runOne, stopped };
+}

@@ -1,0 +1,294 @@
+/**
+ * selftest.js — 큐룸 자체 점검 (브라우저·Node 공용)
+ *
+ *   브라우저: tests/index.html 을 연다 (결과가 화면에 나옵니다)
+ *   Node:     node scripts/selftest.mjs
+ *
+ * DOM 없이 도는 순수 로직만 검사합니다: 모델 · 멘션 · 프롬프트 · 연결 경로 · 내보내기 · 마크다운 렌더 · 저장 보정.
+ */
+
+import {
+  AI_LIBRARY,
+  MAX_PARTICIPANTS,
+  PRESETS,
+  activeAis,
+  createMessage,
+  createRoom,
+  leadAi,
+  normalizeRoom,
+  participantFromLibrary,
+} from "../src/core/models.js";
+import { parseMentions, stripMentions } from "../src/core/mentions.js";
+import { buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
+import { roomToMarkdown, roomToPlainText } from "../src/core/export.js";
+import { emptyState, normalizeState } from "../src/core/repository.js";
+import { resolveRoute } from "../src/core/engine.js";
+import { mdToHtml } from "../src/ui/markdown.js";
+
+const j = (v) => JSON.stringify(v);
+
+const assert = {
+  ok(value, message = "") {
+    if (!value) throw new Error(message || "참이어야 합니다");
+  },
+  equal(actual, expected, message = "") {
+    if (actual !== expected) throw new Error(`${message} (기대 ${j(expected)}, 실제 ${j(actual)})`);
+  },
+  notEqual(actual, expected, message = "") {
+    if (actual === expected) throw new Error(message || `${j(actual)} 는 달라야 합니다`);
+  },
+  deepEqual(actual, expected, message = "") {
+    if (j(actual) !== j(expected)) throw new Error(`${message} (기대 ${j(expected)}, 실제 ${j(actual)})`);
+  },
+  match(text, re, message = "") {
+    if (!re.test(String(text))) throw new Error(`${message} (패턴 ${re} 를 찾지 못함)`);
+  },
+};
+
+export function runSelftest() {
+  const results = [];
+  let group = "";
+
+  const describe = (name) => {
+    group = name;
+    results.push({ type: "group", name });
+  };
+  const test = (name, fn) => {
+    try {
+      fn();
+      results.push({ type: "pass", group, name });
+    } catch (err) {
+      results.push({ type: "fail", group, name, message: err?.message || String(err) });
+    }
+  };
+
+  /* ── 1. 방·참가자 ─────────────────────────────── */
+  describe("1. 방·참가자 모델");
+
+  test("프리셋 방: 참가자 수와 큐 콜러", () => {
+    for (const preset of PRESETS) {
+      const room = createRoom({ presetKey: preset.key, humanName: "광민" });
+      assert.equal(room.participants.length, preset.aiKeys.length + 1, preset.key);
+      const lead = leadAi(room);
+      assert.ok(lead, `${preset.key}: 큐 콜러가 있어야 합니다`);
+      assert.equal(lead.name, AI_LIBRARY.find((a) => a.key === preset.leadKey).name);
+      assert.equal(room.participants.filter((p) => p.kind === "human").length, 1);
+      assert.equal(room.messages.length, 1, "방 안내 메시지 1개");
+    }
+  });
+
+  test("빈 방은 나만 들어 있다", () => {
+    const room = createRoom({ title: "테스트" });
+    assert.equal(room.participants.length, 1);
+    assert.equal(room.participants[0].kind, "human");
+    assert.equal(activeAis(room).length, 0);
+  });
+
+  test("깨진 저장본도 보정해서 읽는다", () => {
+    const room = normalizeRoom({ title: "옛날 방", participants: [{ kind: "ai", name: "클로드" }] });
+    assert.ok(room.id);
+    assert.ok(room.participants.some((p) => p.kind === "human"), "사람이 없으면 보충");
+    assert.equal(room.participants.find((p) => p.kind === "ai").provider, "bridge");
+  });
+
+  test("같은 AI를 두 번 불러도 각자 id를 갖는다", () => {
+    const a = participantFromLibrary("claude");
+    const b = participantFromLibrary("claude");
+    assert.notEqual(a.id, b.id);
+  });
+
+  test("참가자 상한은 12명", () => {
+    assert.equal(MAX_PARTICIPANTS, 12);
+  });
+
+  /* ── 2. @멘션 ─────────────────────────────────── */
+  describe("2. @멘션 호출");
+  const room = createRoom({ presetKey: "free", humanName: "광민" });
+  const namesOf = (text) =>
+    parseMentions(text, room.participants).ids.map((id) => room.participants.find((p) => p.id === id).name);
+
+  test("@이름 한 명", () => {
+    assert.deepEqual(namesOf("@클로드 이번 글 목차 잡아 줘"), ["클로드"]);
+  });
+  test("@all · @전체 · @모두", () => {
+    assert.equal(parseMentions("@all 다들 의견 줘", room.participants).all, true);
+    assert.equal(parseMentions("@전체 모여", room.participants).all, true);
+    assert.equal(parseMentions("@모두 확인", room.participants).all, true);
+  });
+  test("여러 명은 방 순서대로", () => {
+    assert.deepEqual(namesOf("@제미나이 확인하고 @클로드 정리해 줘"), ["클로드", "제미나이"]);
+  });
+  test("이름이 겹쳐도 정확히 잡는다", () => {
+    assert.deepEqual(namesOf("@말랑이랑 @챗GPT 불러"), ["말랑이", "챗GPT"]);
+    assert.deepEqual(namesOf("@클로드야"), ["클로드"]);
+    assert.deepEqual(namesOf("@클로드2"), [], "@클로드2는 다른 이름");
+  });
+  test("사람 이름은 AI로 잡지 않는다", () => {
+    assert.deepEqual(namesOf("@광민 이건 내가 할게"), []);
+  });
+  test("호출문 제거", () => {
+    assert.equal(stripMentions("@클로드 이번 주 주제 뽑아 줘", room.participants), "이번 주 주제 뽑아 줘");
+  });
+
+  /* ── 3. 프롬프트 ──────────────────────────────── */
+  describe("3. 프롬프트 조립");
+  const lead = leadAi(room);
+  const claude = room.participants.find((p) => p.name === "클로드");
+
+  test("시스템 프롬프트에 역할·규칙·동료가 들어간다", () => {
+    const system = buildSystemPrompt(lead, room);
+    assert.match(system, /큐 콜러/);
+    assert.match(system, /한국어로 답한다/);
+    assert.match(system, /같이 일하는 AI/);
+    assert.match(system, /클로드/);
+  });
+
+  test("대화 기록은 글자 수 안에서 최근 것부터", () => {
+    const r = createRoom({ presetKey: "blog" });
+    for (let i = 0; i < 40; i += 1) {
+      r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: `메시지 ${i} `.repeat(20) }));
+    }
+    const t = buildTranscript(r, { maxChars: 2000 });
+    assert.ok(t.length < 2600, `너무 깁니다: ${t.length}`);
+    assert.match(t, /메시지 39/);
+    assert.ok(!t.includes("메시지 0 "), "오래된 대화는 잘린다");
+  });
+
+  test("답변 모드에는 큐 콜러의 분배가 붙는다", () => {
+    const user = buildUserPrompt({ mode: "answer", request: "글 써 줘", transcript: "[광민] 안녕", planText: "클로드: 목차" });
+    assert.match(user, /\[큐 콜러의 분배\]/);
+    assert.match(user, /클로드: 목차/);
+  });
+
+  test("분배·정리 모드는 각자의 출력 형식을 요구한다", () => {
+    const plan = buildUserPrompt({ mode: "plan", request: "글 써 줘", targets: ["클로드", "챗GPT"] });
+    assert.match(plan, /\[일 분배 지시\]/);
+    assert.match(plan, /답할 순서/);
+    const summary = buildUserPrompt({ mode: "summary", request: "정리해 줘" });
+    assert.match(summary, /## 결론/);
+    assert.match(summary, /## 다음 할 일/);
+  });
+
+  test("콜 카드는 시스템+사용자 프롬프트를 한 덩어리로 담는다", () => {
+    const system = buildSystemPrompt(claude, room);
+    const user = buildUserPrompt({ mode: "answer", request: "도입부 봐 줘" });
+    const card = buildCallCard({ participant: claude, system, user });
+    assert.match(card, /큐룸\(CUE ROOM\)/);
+    assert.match(card, /\[요청\]/);
+    assert.match(card, /도입부 봐 줘/);
+    assert.ok(card.length > 200, "카드가 너무 짧습니다");
+  });
+
+  /* ── 4. 연결 경로 ─────────────────────────────── */
+  describe("4. AI 연결 경로");
+
+  test("키가 없으면 복붙 브리지", () => {
+    const route = resolveRoute(claude, { keys: {}, models: {} });
+    assert.equal(route.mode, "bridge");
+    assert.match(route.reason, /키가 없습니다/);
+  });
+  test("키가 있으면 API", () => {
+    const route = resolveRoute(claude, { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } });
+    assert.equal(route.mode, "api");
+    assert.equal(route.model, "claude-x");
+  });
+  test("복붙 브리지 제공자는 항상 브리지", () => {
+    const pickle = room.participants.find((p) => p.name === "피크리");
+    const route = resolveRoute(pickle, { keys: { gemini: "k" }, models: {} });
+    assert.equal(route.mode, "bridge");
+  });
+  test("데모 제공자는 데모", () => {
+    const route = resolveRoute({ ...claude, provider: "demo" }, { keys: {} });
+    assert.equal(route.mode, "demo");
+  });
+
+  /* ── 5. 내보내기 ──────────────────────────────── */
+  describe("5. 대화 내보내기");
+
+  test("마크다운에 참가자·대화·배지가 들어간다", () => {
+    const r = createRoom({ presetKey: "blog" });
+    r.messages.push(
+      createMessage({ roomId: r.id, kind: "text", authorId: r.participants[0].id, authorName: "광민", text: "@클로드 목차 잡아 줘" })
+    );
+    r.messages.push(
+      createMessage({
+        roomId: r.id,
+        kind: "ai",
+        authorName: "클로드",
+        authorEmoji: "📐",
+        text: "## 목차\n1. 도입",
+        role: "summary",
+        via: "bridge",
+      })
+    );
+    const md = roomToMarkdown(r);
+    assert.match(md, /^# ✍️ 블로그 기획회의/);
+    assert.match(md, /👑 정리/);
+    assert.match(md, /🔗 복붙/);
+    assert.match(md, /### 📐 클로드/);
+    assert.match(md, /1. 도입/);
+  });
+
+  test("평문 내보내기", () => {
+    const r = createRoom({ presetKey: "youtube" });
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "대본 써 줘" }));
+    assert.match(roomToPlainText(r), /광민: 대본 써 줘/);
+  });
+
+  /* ── 6. 마크다운 렌더 ─────────────────────────── */
+  describe("6. 마크다운 렌더 (XSS 방어 포함)");
+
+  test("HTML은 글자로 보인다", () => {
+    const html = mdToHtml('<script>alert(1)</script> **굵게**');
+    assert.ok(!html.includes("<script>"), "스크립트 태그가 살아 있으면 안 됩니다");
+    assert.match(html, /&lt;script&gt;/);
+    assert.match(html, /<strong>굵게<\/strong>/);
+  });
+  test("제목·목록·체크박스·코드", () => {
+    const html = mdToHtml("## 결론\n- 하나\n- [ ] 할 일\n```\ncode\n```");
+    assert.match(html, /<h3>결론<\/h3>/);
+    assert.match(html, /<li>하나<\/li>/);
+    assert.match(html, /class="task"/);
+    assert.match(html, /<pre><code>code<\/code><\/pre>/);
+  });
+  test("빈 입력", () => {
+    assert.equal(mdToHtml(""), "");
+    assert.equal(mdToHtml(null), "");
+  });
+
+  /* ── 7. 저장소 보정 ───────────────────────────── */
+  describe("7. 저장·불러오기");
+
+  test("빈 상태", () => {
+    const s = emptyState();
+    assert.equal(s.rooms.length, 0);
+    assert.equal(s.settings.humanName, "광민");
+    assert.ok(s.settings.models.gemini);
+  });
+  test("망가진 JSON은 빈 상태로", () => {
+    const s = normalizeState({ rooms: "이상한 값", settings: null });
+    assert.deepEqual(s.rooms, []);
+    assert.equal(s.settings.theme, "dark");
+  });
+  test("현재 방이 사라졌으면 첫 방으로", () => {
+    const a = createRoom({ presetKey: "blog" });
+    const b = createRoom({ presetKey: "free" });
+    const s = normalizeState({ currentRoomId: "없는방", rooms: [a, b] });
+    assert.equal(s.currentRoomId, a.id);
+  });
+  test("저장 → 다시 읽기 왕복", () => {
+    const a = createRoom({ presetKey: "polish" });
+    a.messages.push(
+      createMessage({ roomId: a.id, kind: "ai", authorName: "피크리", text: "고쳤습니다", status: "bridge", card: "카드" })
+    );
+    const round = normalizeState(JSON.parse(JSON.stringify({ currentRoomId: a.id, rooms: [a], settings: {} })));
+    const msg = round.rooms[0].messages[round.rooms[0].messages.length - 1];
+    assert.equal(msg.status, "bridge");
+    assert.equal(msg.card, "카드");
+    assert.equal(round.rooms[0].participants.length, a.participants.length);
+  });
+
+  const passed = results.filter((r) => r.type === "pass").length;
+  const failures = results.filter((r) => r.type === "fail");
+  return { results, passed, failed: failures.length, failures };
+}

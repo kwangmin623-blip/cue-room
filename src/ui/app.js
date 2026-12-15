@@ -1,0 +1,1623 @@
+/**
+ * app.js — 큐룸 화면과 흐름
+ *
+ *  방 목록 · 대화 · 참가자 · 모달을 그리고,
+ *  "누구를 어떤 순서로 부를지"만 정합니다. AI 호출은 core/engine.js가 합니다.
+ */
+
+import {
+  AI_LIBRARY,
+  DEFAULT_SETTINGS,
+  MAX_PARTICIPANTS,
+  PRESETS,
+  PROVIDERS,
+  activeAis,
+  ais,
+  createHuman,
+  createMessage,
+  createParticipant,
+  createRoom,
+  findParticipant,
+  leadAi,
+  participantFromLibrary,
+} from "../core/models.js";
+import { createLocalRepository, emptyState, normalizeState } from "../core/repository.js";
+import { parseMentions, stripMentions } from "../core/mentions.js";
+import { createRunner, preparePrompts, resolveRoute } from "../core/engine.js";
+import { roomToMarkdown, roomToPlainText, providerSummary } from "../core/export.js";
+import { dateLabel, fullLabel, relativeLabel, timeLabel } from "../core/time.js";
+import { mdToHtml } from "./markdown.js";
+import { autoGrow, clear, copyText, downloadText, h, qs, safeFilename } from "./dom.js";
+
+/* ── 상태 ───────────────────────────────────────────── */
+const repo = createLocalRepository();
+let state = repo.load();
+
+const ui = {
+  busy: false,
+  abort: null,
+  bridge: null,
+  menuOpen: false,
+  modalCleanup: null,
+};
+
+const $ = (sel) => qs(sel);
+const room = () => state.rooms.find((r) => r.id === state.currentRoomId) || null;
+
+/* ── 저장 ───────────────────────────────────────────── */
+function save() {
+  repo.save(state);
+}
+function touchRoom(r) {
+  if (r) r.updatedAt = new Date().toISOString();
+  save();
+}
+
+/* ── 시작 ───────────────────────────────────────────── */
+function boot() {
+  applyTheme();
+
+  if (!state.rooms.length) {
+    const first = createRoom({ presetKey: "blog", humanName: state.settings.humanName });
+    state.rooms.push(first);
+    state.currentRoomId = first.id;
+    save();
+  }
+
+  const fromHash = readHashRoom();
+  if (fromHash && state.rooms.some((r) => r.id === fromHash)) state.currentRoomId = fromHash;
+  if (!room()) state.currentRoomId = state.rooms[0]?.id || null;
+
+  bindEvents();
+  renderAll();
+  if (repo.kind === "memory") {
+    toast("이 브라우저는 저장이 막혀 있어 새로고침하면 대화가 사라집니다.");
+  }
+}
+
+function readHashRoom() {
+  const m = /[#&]room=([A-Za-z0-9_-]+)/.exec(location.hash || "");
+  return m ? m[1] : null;
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = state.settings.theme === "light" ? "light" : "dark";
+}
+
+/* ── 렌더 ───────────────────────────────────────────── */
+function renderAll() {
+  renderRoomList();
+  renderHeader();
+  renderCrew();
+  renderTranscript();
+  renderMentionBar();
+  renderMe();
+}
+
+function renderMe() {
+  const name = state.settings.humanName || "광민";
+  $("#me-name").textContent = name;
+  $("#me-avatar").textContent = name.slice(0, 1) || "나";
+  $("#me-sub").textContent = repo.kind === "memory" ? "저장 안 됨(임시)" : "이 브라우저에 저장 중";
+}
+
+function renderRoomList() {
+  const list = clear($("#room-list"));
+  for (const r of state.rooms) {
+    const aiCount = activeAis(r).length;
+    const isActive = r.id === state.currentRoomId;
+    const item = h(
+      "li",
+      {},
+      h(
+        "button",
+        {
+          class: `room-item${isActive ? " is-active" : ""}`,
+          type: "button",
+          title: `${r.title} · AI ${aiCount}명`,
+          onclick: () => switchRoom(r.id),
+        },
+        h("span", { class: "r-emoji", text: r.emoji || "🎛️" }),
+        h(
+          "span",
+          { class: "r-text" },
+          h("span", { class: "r-name", text: r.title }),
+          h("span", { class: "r-meta", text: `AI ${aiCount} · ${relativeLabel(r.updatedAt)}` })
+        )
+      )
+    );
+    list.append(item);
+  }
+}
+
+function renderHeader() {
+  const r = room();
+  if (!r) return;
+  $("#room-title").textContent = `${r.emoji || "🎛️"} ${r.title}`;
+  const active = activeAis(r).length;
+  const lead = leadAi(r);
+  const bits = [`AI ${active}명`, `참가자 ${r.participants.length}명`];
+  if (lead) bits.push(`👑 ${lead.name}`);
+  const summary = providerSummary(r);
+  if (summary) bits.push(summary);
+  $("#room-sub").textContent = bits.join(" · ");
+  $("#crew-count").textContent = String(r.participants.length);
+  $("#crew-limit").textContent = `· ${r.participants.length}/${MAX_PARTICIPANTS}`;
+}
+
+function renderCrew() {
+  const r = room();
+  const list = clear($("#crew-list"));
+  if (!r) return;
+
+  for (const p of r.participants) {
+    if (p.kind === "human") {
+      list.append(
+        h(
+          "li",
+          {},
+          h(
+            "button",
+            {
+              class: "crew-item",
+              type: "button",
+              onclick: () => openSettings(),
+              title: "내 이름 바꾸기",
+            },
+            h("span", { class: "avatar avatar-me", text: p.emoji || p.name.slice(0, 1) }),
+            h(
+              "span",
+              { class: "c-text" },
+              h("span", { class: "c-name" }, p.name, h("span", { class: "badge", text: "나" })),
+              h("span", { class: "c-role", text: "방 주인 · 시키는 사람" })
+            )
+          )
+        )
+      );
+      continue;
+    }
+
+    const route = resolveRoute(p, state.settings);
+    const dot = route.mode === "api" ? "on" : "warn";
+    const providerLabel = PROVIDERS[p.provider]?.label || "복붙 브리지";
+    const statusText =
+      route.mode === "api"
+        ? `${providerLabel} · ${route.model || "기본 모델"}`
+        : route.mode === "demo"
+        ? "데모 응답(연습)"
+        : `${providerLabel} · 콜 카드`;
+    const roleLine = (p.rolePrompt || "").replace(/\s+/g, " ").slice(0, 46) || "역할 없음";
+
+    list.append(
+      h(
+        "li",
+        {},
+        h(
+          "button",
+          {
+            class: `crew-item${p.enabled ? "" : " is-off"}`,
+            type: "button",
+            title: `${p.name} 편집`,
+            onclick: () => openParticipantEditor(p.id),
+          },
+          h("span", { class: "avatar avatar-ai", text: p.emoji || "🤖" }),
+          h(
+            "span",
+            { class: "c-text" },
+            h(
+              "span",
+              { class: "c-name" },
+              p.name,
+              p.isLead ? h("span", { class: "crown", title: "큐 콜러" }, "👑") : null,
+              !p.enabled ? h("span", { class: "badge", text: "꺼짐" }) : null
+            ),
+            h("span", { class: "c-role", text: roleLine })
+          ),
+          h(
+            "span",
+            { class: "c-text", style: "flex:0 0 auto;text-align:right" },
+            h("span", { class: "status-dot " + dot, title: statusText }),
+            h("span", { class: "c-role", text: statusText.slice(0, 18) })
+          )
+        )
+      )
+    );
+  }
+}
+
+function renderTranscript() {
+  const r = room();
+  const box = $("#transcript");
+  if (!r) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+
+  const inner = h("div", { class: "transcript-inner" });
+  if (!r.messages.length) inner.append(renderEmptyRoom());
+  for (const m of r.messages) inner.append(renderMessage(m, r));
+
+  clear(box).append(inner);
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function renderEmptyRoom() {
+  const tips = [
+    ["@피크리 이번 주 블로그 주제 5개 뽑아 줘", "한 명만 부르기"],
+    ["@all 이 글 도입부 같이 봐 줘", "방의 AI 전부 부르기"],
+    ["👑 큐 콜러", "팀장 AI가 일을 나누고 마지막에 정리"],
+  ];
+  return h(
+    "div",
+    { class: "empty-room" },
+    h("div", { class: "big", text: "🎛️" }),
+    h("h2", { text: "무대가 비어 있어요" }),
+    h("p", { text: "시키고 싶은 일을 그냥 적어 보세요. AI를 부르지 않아도 대화는 이 방에 남습니다." }),
+    h(
+      "div",
+      { class: "empty-tips" },
+      ...tips.map(([text, desc]) =>
+        h(
+          "button",
+          {
+            class: "empty-tip",
+            type: "button",
+            onclick: () => {
+              const input = $("#composer-input");
+              input.value = text.startsWith("👑") ? "" : text;
+              autoGrow(input);
+              input.focus();
+              if (text.startsWith("👑")) toast("입력창 위 👑 큐 콜러 버튼을 누르면 정리가 시작됩니다.");
+            },
+          },
+          h("span", { text: "›" }),
+          h("span", {}, h("b", { text: text }), ` — ${desc}`)
+        )
+      )
+    )
+  );
+}
+
+function messageBadges(m) {
+  const badges = [];
+  if (m.role === "plan") badges.push(h("span", { class: "badge badge-plan", text: "👑 일 분배" }));
+  if (m.role === "summary") badges.push(h("span", { class: "badge badge-summary", text: "👑 정리" }));
+  if (m.kind === "ai" && !m.role) {
+    const p = room()?.participants.find((x) => x.id === m.authorId);
+    if (p?.isLead) badges.push(h("span", { class: "badge badge-lead", text: "👑 큐 콜러" }));
+  }
+  if (m.via === "bridge") badges.push(h("span", { class: "badge badge-bridge", text: "🔗 복붙" }));
+  if (m.via === "demo") badges.push(h("span", { class: "badge badge-demo", text: "🧪 데모" }));
+  return badges;
+}
+
+function renderMessage(m, r) {
+  if (m.kind === "system") {
+    return h("div", { class: "msg-system" }, h("span", { text: m.text }));
+  }
+
+  const isMe = m.kind === "text";
+  const el = h("article", {
+    class: `msg${isMe ? " me" : ""}`,
+    dataset: { msgId: m.id },
+  });
+
+  el.append(
+    h("div", { class: `avatar ${isMe ? "avatar-me" : "avatar-ai"}` }, m.authorEmoji || (isMe ? "나" : "🤖"))
+  );
+
+  const head = h(
+    "div",
+    { class: "msg-head" },
+    h("span", { class: "msg-author", text: m.authorName }),
+    ...messageBadges(m),
+    h("span", { class: "msg-time", text: timeLabel(m.createdAt) })
+  );
+
+  if (m.text) {
+    head.append(
+      h(
+        "span",
+        { class: "msg-actions" },
+        h("button", {
+          class: "btn btn-ghost btn-xs",
+          type: "button",
+          dataset: { act: "copy-msg", id: m.id },
+          title: "이 답 복사",
+          text: "복사",
+        })
+      )
+    );
+  }
+  el.append(h("div", { class: "msg-body" }, head));
+
+  const body = el.querySelector(".msg-body");
+
+  if (m.status === "pending") {
+    body.append(
+      h(
+        "div",
+        { class: "msg-status" },
+        h("span", { class: "dots" }, h("i"), h("i"), h("i")),
+        m.role === "plan" ? "일을 나누는 중…" : m.role === "summary" ? "정리하는 중…" : "답변 준비 중…"
+      )
+    );
+    return el;
+  }
+
+  if (m.status === "bridge") {
+    body.append(
+      h(
+        "div",
+        { class: "msg-card" },
+        h("p", { text: m.error || "이 AI는 아직 자동 연결이 없어 복붙으로 부릅니다." }),
+        h(
+          "div",
+          { class: "row" },
+          h("button", {
+            class: "btn btn-primary btn-sm",
+            type: "button",
+            dataset: { act: "open-bridge", id: m.id },
+            text: "🔗 콜 카드 열기",
+          }),
+          h("button", {
+            class: "btn btn-outline btn-sm",
+            type: "button",
+            dataset: { act: "copy-card", id: m.id },
+            text: "프롬프트만 복사",
+          })
+        )
+      )
+    );
+    return el;
+  }
+
+  if (m.status === "error") {
+    body.append(
+      h(
+        "div",
+        { class: "msg-card" },
+        h("p", { class: "msg-error", text: m.error || "답변을 받지 못했습니다." }),
+        h(
+          "div",
+          { class: "row" },
+          m.card
+            ? h("button", {
+                class: "btn btn-outline btn-sm",
+                type: "button",
+                dataset: { act: "open-bridge", id: m.id },
+                text: "🔗 복붙으로 받기",
+              })
+            : null,
+          h("button", {
+            class: "btn btn-ghost btn-sm",
+            type: "button",
+            dataset: { act: "retry", id: m.id },
+            text: "다시 시도",
+          })
+        )
+      )
+    );
+    return el;
+  }
+
+  const textEl = h("div", { class: "msg-text", html: mdToHtml(m.text) });
+  body.append(textEl);
+
+  if (m.via === "bridge") {
+    body.append(h("div", { class: "msg-note", text: "외부 AI 앱에서 받은 답을 붙여넣은 글입니다." }));
+  }
+  if (m.via === "demo") {
+    body.append(h("div", { class: "msg-note", text: "연습용 데모 응답입니다. 실제 AI를 부르지 않았습니다." }));
+  }
+  return el;
+}
+
+function renderMentionBar() {
+  const r = room();
+  const bar = clear($("#mention-bar"));
+  if (!r) return;
+  const list = ais(r);
+  if (!list.length) {
+    bar.append(h("span", { class: "chip", text: "AI가 없습니다 · ＋ AI 부르기" }));
+    return;
+  }
+  for (const p of list) {
+    const chip = h(
+      "button",
+      {
+        class: "chip",
+        type: "button",
+        title: `${p.name} 부르기${p.isLead ? " (큐 콜러)" : ""}${p.enabled ? "" : " · 꺼짐"}`,
+        onclick: () => insertMention(p.name),
+      },
+      h("span", { text: `@${p.name}` }),
+      p.isLead ? h("span", { class: "c-lead", text: "👑" }) : null,
+      !p.enabled ? h("span", { class: "muted", text: "꺼짐" }) : null
+    );
+    bar.append(chip);
+  }
+  bar.append(
+    h(
+      "button",
+      { class: "chip", type: "button", title: "모든 AI 부르기", onclick: () => insertMention("all") },
+      h("span", { text: "@all" })
+    )
+  );
+}
+
+function insertMention(name) {
+  const input = $("#composer-input");
+  const token = `@${name} `;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const glue = before && !/\s$/.test(before) ? " " : "";
+  input.value = `${before}${glue}${token}${after}`;
+  const pos = before.length + glue.length + token.length;
+  input.focus();
+  input.setSelectionRange(pos, pos);
+  autoGrow(input);
+}
+
+/* ── 이벤트 ─────────────────────────────────────────── */
+function bindEvents() {
+  $("#btn-send").addEventListener("click", handleSend);
+  $("#btn-lead").addEventListener("click", handleLead);
+  $("#btn-stop").addEventListener("click", () => {
+    ui.abort?.abort();
+    toast("멈췄습니다.");
+  });
+
+  const input = $("#composer-input");
+  input.addEventListener("input", () => autoGrow(input));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      handleSend();
+    }
+  });
+
+  $("#btn-new-room").addEventListener("click", openNewRoom);
+  $("#btn-settings").addEventListener("click", openSettings);
+  $("#btn-crew").addEventListener("click", toggleCrew);
+  $("#btn-crew-close").addEventListener("click", closePanels);
+  $("#btn-add-ai").addEventListener("click", openAddAi);
+  $("#btn-add-human").addEventListener("click", openAddHuman);
+  $("#btn-sidebar-open").addEventListener("click", openSidebar);
+  $("#btn-sidebar-close").addEventListener("click", closePanels);
+  $("#scrim").addEventListener("click", closePanels);
+
+  $("#btn-room-menu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleRoomMenu();
+  });
+  $("#room-menu").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    hideRoomMenu();
+    handleRoomMenu(btn.dataset.action);
+  });
+  document.addEventListener("click", (e) => {
+    if (ui.menuOpen && !e.target.closest("#room-menu") && !e.target.closest("#btn-room-menu")) hideRoomMenu();
+  });
+
+  $("#transcript").addEventListener("click", handleTranscriptClick);
+
+  $("#modal-root").addEventListener("click", (e) => {
+    if (e.target.matches("[data-close]")) closeModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!$("#modal-root").hidden) closeModal();
+      else if (ui.menuOpen) hideRoomMenu();
+      else closePanels();
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") handleSend();
+  });
+
+  window.addEventListener("hashchange", () => {
+    const id = readHashRoom();
+    if (id && id !== state.currentRoomId && state.rooms.some((r) => r.id === id)) switchRoom(id, false);
+  });
+}
+
+async function handleTranscriptClick(e) {
+  const btn = e.target.closest("[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const id = btn.dataset.id;
+  const r = room();
+  const msg = r?.messages.find((m) => m.id === id);
+
+  if (act === "copy-msg" && msg) {
+    const ok = await copyText(msg.text);
+    toast(ok ? "복사했습니다." : "복사하지 못했습니다. 길게 눌러 복사해 주세요.");
+    return;
+  }
+  if (act === "copy-card" && msg) {
+    const ok = await copyText(msg.card || "");
+    toast(ok ? "프롬프트를 복사했습니다. AI 앱에 붙여 넣으세요." : "복사하지 못했습니다.");
+    return;
+  }
+  if (act === "open-bridge" && msg) {
+    openBridge({ participantId: msg.authorId, msgId: msg.id, request: msg.request || "", mode: msg.mode || "answer" });
+    return;
+  }
+  if (act === "retry" && msg) {
+    retryMessage(msg);
+  }
+}
+
+/* ── 메시지 보내기 ──────────────────────────────────── */
+function addUserMessage(text) {
+  const r = room();
+  if (!r) return null;
+  const human = r.participants.find((p) => p.kind === "human") || createHuman(state.settings.humanName);
+  const msg = createMessage({
+    roomId: r.id,
+    authorId: human.id,
+    authorName: human.name,
+    authorEmoji: human.emoji || human.name.slice(0, 1),
+    kind: "text",
+    text,
+  });
+  r.messages.push(msg);
+  touchRoom(r);
+  renderTranscript();
+  return msg;
+}
+
+function handleSend() {
+  const r = room();
+  if (!r) return;
+  const input = $("#composer-input");
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  if (ui.busy) {
+    toast("아직 답변을 받는 중입니다. ■ 멈추기를 누르고 보내 주세요.");
+    return;
+  }
+
+  addUserMessage(text);
+  input.value = "";
+  autoGrow(input);
+
+  const mentions = parseMentions(text, r.participants);
+  const targets = mentions.all
+    ? activeAis(r)
+    : mentions.ids.map((id) => findParticipant(r, id)).filter((p) => p && p.enabled);
+
+  if (!targets.length) {
+    if (mentions.ids.length) toast("부른 AI가 꺼져 있습니다. 참가자에서 켜 주세요.");
+    return;
+  }
+  const request = stripMentions(text, r.participants) || text;
+  runAnswers({ request, targets });
+}
+
+function handleLead() {
+  const r = room();
+  if (!r) return;
+  if (ui.busy) {
+    toast("아직 답변을 받는 중입니다.");
+    return;
+  }
+  if (!leadAi(r)) {
+    toast("이 방에 👑 큐 콜러로 지정된 AI가 없습니다. 참가자를 눌러 지정해 주세요.");
+    return;
+  }
+  const input = $("#composer-input");
+  const text = input.value.trim();
+  if (text) addUserMessage(text);
+  input.value = "";
+  autoGrow(input);
+  runLeadRound(text || "지금까지 대화를 하나의 결론으로 정리해 주세요.");
+}
+
+function setBusy(busy) {
+  ui.busy = busy;
+  $("#btn-send").disabled = busy;
+  $("#btn-lead").disabled = busy;
+  $("#progress").hidden = !busy;
+  $("#btn-stop").hidden = !busy;
+  $("#composer-hint-text").textContent = busy
+    ? "AI가 답하는 중입니다. 멈추려면 오른쪽 ■ 멈추기를 누르세요."
+    : "Enter 전송 · Shift+Enter 줄바꿈 · @이름 호출 · 👑 큐 콜러 정리";
+}
+
+function makeRunner(r) {
+  return createRunner({
+    room: r,
+    settings: state.settings,
+    signal: ui.abort.signal,
+    onAdd: (m) => {
+      r.messages.push(m);
+      touchRoom(r);
+      renderTranscript();
+    },
+    onUpdate: () => {
+      touchRoom(r);
+      renderTranscript();
+    },
+  });
+}
+
+async function runAnswers({ request, targets, planText = "" }) {
+  const r = room();
+  if (!r) return;
+  if (ui.busy || targets.length === 0) return;
+
+  ui.abort = new AbortController();
+  setBusy(true);
+  const runner = makeRunner(r);
+
+  try {
+    const finished = [];
+    for (const target of targets) {
+      if (ui.abort.signal.aborted) break;
+      finished.push(await runner.runOne(target, { request, mode: "answer", planText }));
+    }
+    if (!ui.abort.signal.aborted) maybeOpenBridge(finished);
+  } finally {
+    setBusy(false);
+    ui.abort = null;
+    save();
+    renderHeader();
+    renderCrew();
+    $("#composer-input").focus();
+  }
+}
+
+async function runLeadRound(request) {
+  const r = room();
+  const lead = leadAi(r);
+  if (!r || !lead || ui.busy) return;
+
+  ui.abort = new AbortController();
+  setBusy(true);
+  const runner = makeRunner(r);
+  const targets = activeAis(r).filter((p) => p.id !== lead.id);
+  const finished = [];
+
+  try {
+    const planMsg = await runner.runOne(lead, {
+      request,
+      mode: "plan",
+      targets: targets.map((t) => t.name),
+    });
+    finished.push(planMsg);
+    const planOk = planMsg.status === "sent" && planMsg.text;
+
+    if (!planOk) {
+      addSystemMessage(
+        `👑 ${lead.name}에게 일 분배를 받지 못했습니다. 그래도 ${targets.length ? "다른 AI들이" : "혼자서"} 요청대로 답합니다. ` +
+          `콜 카드로 ${lead.name} 답을 받아 올린 뒤 다시 눌러 보세요.`
+      );
+    }
+
+    for (const target of targets) {
+      if (ui.abort.signal.aborted) break;
+      finished.push(
+        await runner.runOne(target, {
+          request,
+          mode: "answer",
+          planText: planOk ? planMsg.text : "",
+        })
+      );
+    }
+
+    if (!ui.abort.signal.aborted && planOk) {
+      finished.push(await runner.runOne(lead, { request, mode: "summary" }));
+    }
+    if (!ui.abort.signal.aborted) maybeOpenBridge(finished);
+  } finally {
+    setBusy(false);
+    ui.abort = null;
+    save();
+    renderHeader();
+    renderCrew();
+    $("#composer-input").focus();
+  }
+}
+
+function maybeOpenBridge(messages) {
+  if (state.settings.autoOpenBridge === false) return;
+  const first = (messages || []).find((m) => m.status === "bridge");
+  if (!first) return;
+  openBridge({
+    participantId: first.authorId,
+    msgId: first.id,
+    request: first.request || "",
+    mode: first.mode || "answer",
+  });
+}
+
+function retryMessage(msg) {
+  const r = room();
+  const p = r?.participants.find((x) => x.id === msg.authorId);
+  if (!r || !p) return;
+  if (ui.busy) return toast("아직 답변을 받는 중입니다.");
+  const idx = r.messages.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) r.messages.splice(idx, 1);
+  renderTranscript();
+  runAnswers({ request: msg.request || "", targets: [p], planText: msg.planText || "" });
+}
+
+function addSystemMessage(text) {
+  const r = room();
+  if (!r) return;
+  r.messages.push(createMessage({ roomId: r.id, kind: "system", text }));
+  touchRoom(r);
+  renderTranscript();
+}
+
+/* ── 방 전환 ────────────────────────────────────────── */
+function switchRoom(id, updateHash = true) {
+  if (id === state.currentRoomId) {
+    closePanels();
+    return;
+  }
+  state.currentRoomId = id;
+  save();
+  if (updateHash) {
+    try {
+      history.replaceState(null, "", `#room=${id}`);
+    } catch {
+      /* file:// 등에서 무시 */
+    }
+  }
+  closePanels();
+  renderAll();
+  const box = $("#transcript");
+  box.scrollTop = box.scrollHeight;
+}
+
+/* ── 패널 ───────────────────────────────────────────── */
+function openSidebar() {
+  $("#sidebar").classList.add("is-open");
+  $("#scrim").hidden = false;
+}
+function toggleCrew() {
+  const crew = $("#crew");
+  if (crew.classList.contains("is-open")) return closePanels();
+  crew.classList.add("is-open");
+  $("#scrim").hidden = false;
+  $("#btn-crew").setAttribute("aria-expanded", "true");
+  renderCrew();
+}
+function closePanels() {
+  $("#sidebar").classList.remove("is-open");
+  $("#crew").classList.remove("is-open");
+  $("#scrim").hidden = true;
+  $("#btn-crew").setAttribute("aria-expanded", "false");
+}
+
+/* ── 방 메뉴 ────────────────────────────────────────── */
+function toggleRoomMenu() {
+  if (ui.menuOpen) return hideRoomMenu();
+  const menu = $("#room-menu");
+  const rect = $("#btn-room-menu").getBoundingClientRect();
+  menu.hidden = false;
+  const width = menu.offsetWidth || 210;
+  menu.style.top = `${rect.bottom + 6}px`;
+  menu.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
+  ui.menuOpen = true;
+  $("#btn-room-menu").setAttribute("aria-expanded", "true");
+}
+function hideRoomMenu() {
+  $("#room-menu").hidden = true;
+  ui.menuOpen = false;
+  $("#btn-room-menu").setAttribute("aria-expanded", "false");
+}
+
+async function handleRoomMenu(action) {
+  const r = room();
+  if (!r) return;
+  if (action === "rename") return renameRoom(r);
+  if (action === "export-md") {
+    downloadText(`${safeFilename(r.title)}-${dateLabel(new Date().toISOString())}.md`, roomToMarkdown(r));
+    return toast("대화를 .md 파일로 내보냈습니다.");
+  }
+  if (action === "copy-all") {
+    const ok = await copyText(roomToMarkdown(r));
+    return toast(ok ? "대화 전체를 마크다운으로 복사했습니다." : "복사하지 못했습니다.");
+  }
+  if (action === "copy-link") {
+    const url = `${location.origin}${location.pathname}#room=${r.id}`;
+    const ok = await copyText(url);
+    return toast(
+      ok
+        ? "이 방 링크를 복사했습니다. (지금은 같은 브라우저에서만 열립니다)"
+        : "복사하지 못했습니다."
+    );
+  }
+  if (action === "delete") {
+    confirmDialog({
+      title: "이 방을 삭제할까요?",
+      message: `"${r.title}" 의 대화 ${r.messages.length}개가 이 브라우저에서 지워집니다. 되돌릴 수 없습니다.`,
+      confirmText: "삭제",
+      danger: true,
+      onConfirm: () => {
+        state.rooms = state.rooms.filter((x) => x.id !== r.id);
+        if (!state.rooms.length) {
+          const fresh = createRoom({ presetKey: "blog", humanName: state.settings.humanName });
+          state.rooms.push(fresh);
+        }
+        state.currentRoomId = state.rooms[0].id;
+        save();
+        closeModal();
+        renderAll();
+        toast("방을 삭제했습니다.");
+      },
+    });
+  }
+}
+
+function renameRoom(r) {
+  const input = h("input", { class: "input", value: r.title, maxlength: "40" });
+  openModal({
+    title: "방 이름 바꾸기",
+    body: [h("div", { class: "field" }, h("label", { text: "이름" }), input)],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const value = input.value.trim();
+          if (!value) return toast("이름을 입력해 주세요.");
+          r.title = value;
+          touchRoom(r);
+          renderAll();
+          closeModal();
+        },
+        text: "저장",
+      }),
+    ],
+  });
+}
+
+/* ── 모달 ───────────────────────────────────────────── */
+function openModal({ title, body = [], foot = [], wide = false }) {
+  $("#modal-title").textContent = title;
+  const bodyEl = clear($("#modal-body"));
+  bodyEl.append(...body.filter(Boolean));
+  const footEl = clear($("#modal-foot"));
+  footEl.append(...foot.filter(Boolean));
+  $("#modal-root").querySelector(".modal").classList.toggle("is-wide", Boolean(wide));
+  $("#modal-root").hidden = false;
+  document.body.style.overflow = "hidden";
+  setTimeout(() => {
+    const focusable = bodyEl.querySelector("input:not([readonly]), textarea:not([readonly]), select, button");
+    focusable?.focus();
+  }, 40);
+}
+
+function closeModal() {
+  $("#modal-root").hidden = true;
+  document.body.style.overflow = "";
+  if (typeof ui.modalCleanup === "function") {
+    ui.modalCleanup();
+    ui.modalCleanup = null;
+  }
+}
+
+function confirmDialog({ title, message, confirmText = "확인", danger = false, onConfirm }) {
+  openModal({
+    title,
+    body: [h("p", { class: "notice" + (danger ? " warn" : ""), text: message })],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: `btn ${danger ? "btn-danger" : "btn-primary"}`,
+        type: "button",
+        onclick: onConfirm,
+        text: confirmText,
+      }),
+    ],
+  });
+}
+
+/* ── 새 방 ──────────────────────────────────────────── */
+function openNewRoom() {
+  let presetKey = "blog";
+  let emoji = "✍️";
+
+  const titleInput = h("input", { class: "input", placeholder: "예: 다음 주 블로그 회의", maxlength: "40" });
+  const emojiInput = h("input", { class: "input", value: emoji, maxlength: "4", style: "width:74px;text-align:center" });
+  const emojiRow = h("div", { class: "emoji-picker" });
+
+  const emojiOptions = ["✍️", "🎬", "🪄", "💬", "🎛️", "📸", "🎧", "🧠", "🗂️", "💡"];
+  const paintEmoji = () => {
+    clear(emojiRow);
+    for (const e of emojiOptions) {
+      emojiRow.append(
+        h("button", {
+          class: `emoji-opt${e === emoji ? " is-on" : ""}`,
+          type: "button",
+          onclick: () => {
+            emoji = e;
+            emojiInput.value = e;
+            paintEmoji();
+          },
+          text: e,
+        })
+      );
+    }
+  };
+  emojiInput.addEventListener("input", () => {
+    emoji = emojiInput.value || "🎛️";
+    paintEmoji();
+  });
+  paintEmoji();
+
+  const presetList = h("div", { class: "preset-grid" });
+  const paintPresets = () => {
+    clear(presetList);
+    for (const p of PRESETS) {
+      presetList.append(
+        h(
+          "button",
+          {
+            class: `preset-card${presetKey === p.key ? " is-on" : ""}`,
+            type: "button",
+            onclick: () => {
+              presetKey = p.key;
+              emoji = p.emoji;
+              emojiInput.value = p.emoji;
+              if (!titleInput.value.trim()) titleInput.placeholder = `예: ${p.title}`;
+              paintEmoji();
+              paintPresets();
+            },
+          },
+          h("span", { class: "p-emoji", text: p.emoji }),
+          h(
+            "span",
+            { class: "p-text" },
+            h("strong", { text: p.title }),
+            h("span", { text: `${p.desc} · AI ${p.aiKeys.length}명` })
+          )
+        )
+      );
+    }
+    presetList.append(
+      h(
+        "button",
+        {
+          class: `preset-card${presetKey === null ? " is-on" : ""}`,
+          type: "button",
+          onclick: () => {
+            presetKey = null;
+            paintPresets();
+          },
+        },
+        h("span", { class: "p-emoji", text: "⬜" }),
+        h("span", { class: "p-text" }, h("strong", { text: "빈 방" }), h("span", { text: "AI 없이 시작하고 직접 부르기" }))
+      )
+    );
+  };
+  paintPresets();
+
+  openModal({
+    title: "새 방 만들기",
+    body: [
+      h("div", { class: "field" }, h("label", { text: "방 이름" }), titleInput),
+      h(
+        "div",
+        { class: "field" },
+        h("label", { text: "아이콘" }),
+        h("div", { class: "inline" }, emojiInput, emojiRow)
+      ),
+      h("div", { class: "field" }, h("label", { text: "무엇을 하는 방인가요?" }), presetList),
+      h("p", { class: "help", text: "나중에 참가자를 바꾸고 AI 역할도 고칠 수 있습니다." }),
+    ],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const preset = PRESETS.find((p) => p.key === presetKey);
+          const title = titleInput.value.trim() || preset?.title || "새 작업실";
+          const r = createRoom({ title, emoji, presetKey, humanName: state.settings.humanName });
+          state.rooms.push(r);
+          state.currentRoomId = r.id;
+          save();
+          closeModal();
+          switchRoom(r.id);
+          toast(`"${r.title}" 방을 만들었습니다.`);
+        },
+        text: "만들기",
+      }),
+    ],
+  });
+}
+
+/* ── 참가자 ─────────────────────────────────────────── */
+function openAddAi() {
+  const r = room();
+  if (!r) return;
+  if (r.participants.length >= MAX_PARTICIPANTS) {
+    return toast(`한 방에는 ${MAX_PARTICIPANTS}명까지 들어옵니다.`);
+  }
+  const list = h("div", { class: "preset-grid" });
+
+  for (const item of AI_LIBRARY) {
+    const exists = r.participants.some((p) => p.kind === "ai" && p.name === item.name);
+    list.append(
+      h(
+        "button",
+        {
+          class: "preset-card",
+          type: "button",
+          disabled: exists,
+          style: exists ? "opacity:.55" : "",
+          onclick: () => {
+            const p = participantFromLibrary(item.key);
+            r.participants.push(p);
+            touchRoom(r);
+            closeModal();
+            renderAll();
+            toast(`${p.emoji} ${p.name}을(를) 불렀습니다. @${p.name} 또는 콜 카드로 부르세요.`);
+          },
+        },
+        h("span", { class: "p-emoji", text: item.emoji }),
+        h(
+          "span",
+          { class: "p-text" },
+          h("strong", { text: exists ? `${item.name} · 이미 이 방에 있음` : item.name }),
+          h("span", { text: item.blurb })
+        )
+      )
+    );
+  }
+
+  list.append(
+    h(
+      "button",
+      {
+        class: "preset-card",
+        type: "button",
+        onclick: () => {
+          const p = createParticipant({ kind: "ai", name: uniqueName(r, "새 AI"), emoji: "🤖", provider: "bridge" });
+          r.participants.push(p);
+          touchRoom(r);
+          closeModal();
+          renderAll();
+          openParticipantEditor(p.id);
+        },
+      },
+      h("span", { class: "p-emoji", text: "➕" }),
+      h("span", { class: "p-text" }, h("strong", { text: "직접 설정" }), h("span", { text: "이름·역할·연결 방식을 내가 정하기" }))
+    )
+  );
+
+  openModal({
+    title: "AI 부르기",
+    body: [
+      h("p", { class: "help", text: "부른 AI는 이 방에 남습니다. 역할과 연결 방식은 언제든 고칠 수 있어요." }),
+      list,
+    ],
+    foot: [h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "닫기" })],
+  });
+}
+
+function uniqueName(r, base) {
+  let name = base;
+  let n = 2;
+  while (r.participants.some((p) => p.name === name)) {
+    name = `${base}${n}`;
+    n += 1;
+  }
+  return name;
+}
+
+function openAddHuman() {
+  const r = room();
+  if (!r) return;
+  if (r.participants.length >= MAX_PARTICIPANTS) return toast(`한 방에는 ${MAX_PARTICIPANTS}명까지 들어옵니다.`);
+  const input = h("input", { class: "input", placeholder: "예: 서민지", maxlength: "20" });
+  openModal({
+    title: "사람 부르기",
+    body: [
+      h("div", { class: "field" }, h("label", { text: "이름" }), input),
+      h("p", {
+        class: "help",
+        text: "1차 프로토타입은 이 브라우저 안에서만 쓰는 자리입니다. 초대 링크로 실제 사람을 부르는 기능은 2차 정식 서비스에서 붙입니다.",
+      }),
+    ],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const name = input.value.trim();
+          if (!name) return toast("이름을 입력해 주세요.");
+          if (r.participants.some((p) => p.name === name)) return toast("같은 이름이 이미 있습니다.");
+          r.participants.push(createParticipant({ kind: "human", name, emoji: name.slice(0, 1) }));
+          touchRoom(r);
+          closeModal();
+          renderAll();
+          toast(`${name} 자리를 만들었습니다.`);
+        },
+        text: "추가",
+      }),
+    ],
+  });
+}
+
+function openParticipantEditor(participantId) {
+  const r = room();
+  const p = r?.participants.find((x) => x.id === participantId);
+  if (!p || p.kind !== "ai") return;
+
+  const nameInput = h("input", { class: "input", value: p.name, maxlength: "16" });
+  const emojiInput = h("input", { class: "input", value: p.emoji, maxlength: "4", style: "width:74px;text-align:center" });
+  const roleInput = h("textarea", { class: "textarea", rows: "6", value: p.rolePrompt });
+  const providerSelect = h(
+    "select",
+    { class: "select" },
+    ...Object.values(PROVIDERS).map((prov) =>
+      h("option", { value: prov.id, selected: prov.id === p.provider, text: `${prov.emoji} ${prov.label}` })
+    )
+  );
+  const modelInput = h("input", { class: "input", value: p.model || "", placeholder: "기본 모델" });
+  const modelField = h(
+    "div",
+    { class: "field" },
+    h("label", { text: "모델" }),
+    modelInput,
+    h("span", { class: "help", text: "비워 두면 설정의 기본 모델을 씁니다." })
+  );
+
+  const status = h("p", { class: "notice" });
+  const refreshStatus = () => {
+    const test = { ...p, provider: providerSelect.value, model: modelInput.value.trim() };
+    const route = resolveRoute(test, state.settings);
+    if (route.mode === "api") {
+      status.textContent = `✅ ${PROVIDERS[route.providerId].label}로 바로 답합니다. (${route.model})`;
+    } else if (route.mode === "demo") {
+      status.textContent = "🧪 데모: 실제 AI를 부르지 않고 흐름만 연습합니다.";
+    } else {
+      status.textContent = `🔗 ${route.reason}`;
+    }
+    modelField.hidden = !PROVIDERS[providerSelect.value]?.needsKey;
+  };
+  providerSelect.addEventListener("change", refreshStatus);
+  modelInput.addEventListener("input", refreshStatus);
+  refreshStatus();
+
+  const leadSwitch = switchRow({
+    title: "👑 큐 콜러로 지정",
+    desc: "이 방의 순서를 잡고 마지막에 정리합니다. 한 명만 가능합니다.",
+    checked: p.isLead,
+  });
+  const onSwitch = switchRow({
+    title: "이 방에서 쓰기",
+    desc: "꺼 두면 @로 불러도 답하지 않습니다.",
+    checked: p.enabled,
+  });
+
+  openModal({
+    title: `${p.emoji} ${p.name} 편집`,
+    body: [
+      h(
+        "div",
+        { class: "row-2" },
+        h("div", { class: "field" }, h("label", { text: "이름" }), nameInput),
+        h("div", { class: "field" }, h("label", { text: "아이콘" }), emojiInput)
+      ),
+      h(
+        "div",
+        { class: "field" },
+        h("label", { text: "역할 프롬프트" }),
+        roleInput,
+        h("span", {
+          class: "help",
+          text: "이 AI가 어떤 관점으로 답할지 정합니다. AI 앱에 붙여 넣는 콜 카드에 그대로 들어갑니다.",
+        })
+      ),
+      h(
+        "div",
+        { class: "row-2" },
+        h("div", { class: "field" }, h("label", { text: "연결 방식" }), providerSelect),
+        modelField
+      ),
+      status,
+      leadSwitch.el,
+      onSwitch.el,
+    ],
+    foot: [
+      h("button", {
+        class: "btn btn-danger",
+        type: "button",
+        onclick: () =>
+          confirmDialog({
+            title: `${p.name}을(를) 뺄까요?`,
+            message: "이 참가자가 남긴 대화는 그대로 남습니다.",
+            confirmText: "빼기",
+            danger: true,
+            onConfirm: () => {
+              r.participants = r.participants.filter((x) => x.id !== p.id);
+              touchRoom(r);
+              closeModal();
+              renderAll();
+              toast(`${p.name}을(를) 뺐습니다.`);
+            },
+          }),
+        text: "참가자 빼기",
+      }),
+      h("span", { class: "spacer" }),
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const name = nameInput.value.trim();
+          if (!name) return toast("이름을 입력해 주세요.");
+          if (r.participants.some((x) => x.id !== p.id && x.name === name)) return toast("같은 이름이 이미 있습니다.");
+          Object.assign(p, {
+            name,
+            emoji: emojiInput.value.trim() || "🤖",
+            rolePrompt: roleInput.value.trim(),
+            provider: providerSelect.value,
+            model: modelInput.value.trim(),
+            enabled: onSwitch.get(),
+            isLead: leadSwitch.get(),
+          });
+          if (p.isLead) {
+            for (const other of r.participants) if (other.id !== p.id) other.isLead = false;
+          }
+          touchRoom(r);
+          closeModal();
+          renderAll();
+          toast("저장했습니다.");
+        },
+        text: "저장",
+      }),
+    ],
+  });
+}
+
+function switchRow({ title, desc, checked }) {
+  let value = Boolean(checked);
+  const sw = h("button", {
+    class: "switch",
+    type: "button",
+    role: "switch",
+    "aria-checked": String(value),
+    "aria-label": title,
+    onclick: () => {
+      value = !value;
+      sw.setAttribute("aria-checked", String(value));
+    },
+  });
+  const el = h(
+    "div",
+    { class: "toggle-row" },
+    h("div", { class: "t-text" }, h("strong", { text: title }), h("span", { text: desc })),
+    sw
+  );
+  return { el, get: () => value };
+}
+
+/* ── 설정 ───────────────────────────────────────────── */
+function openSettings() {
+  const s = state.settings;
+  const nameInput = h("input", { class: "input", value: s.humanName, maxlength: "16" });
+  const themeSelect = h(
+    "select",
+    { class: "select" },
+    h("option", { value: "dark", selected: s.theme !== "light", text: "다크 (작업실)" }),
+    h("option", { value: "light", selected: s.theme === "light", text: "라이트 (낮에 보기 좋음)" })
+  );
+
+  const blocks = [];
+  const keyInputs = {};
+  const modelInputs = {};
+  for (const prov of [PROVIDERS.gemini, PROVIDERS.openai, PROVIDERS.anthropic]) {
+    const hasKey = Boolean(s.keys[prov.id]);
+    const keyInput = h("input", {
+      class: "input",
+      type: "password",
+      value: s.keys[prov.id] || "",
+      placeholder: prov.id === "gemini" ? "AIza... (무료 키)" : prov.id === "openai" ? "sk-..." : "sk-ant-...",
+      autocomplete: "off",
+      spellcheck: "false",
+    });
+    const modelInput = h("input", { class: "input", value: s.models[prov.id] || prov.defaultModel });
+    keyInputs[prov.id] = keyInput;
+    modelInputs[prov.id] = modelInput;
+
+    const badge = h("span", { class: `badge${hasKey ? " badge-summary" : ""}`, text: hasKey ? "키 있음" : "키 없음" });
+    keyInput.addEventListener("input", () => {
+      const on = Boolean(keyInput.value.trim());
+      badge.textContent = on ? "키 있음(저장 전)" : "키 없음";
+      badge.className = `badge${on ? " badge-summary" : ""}`;
+    });
+
+    blocks.push(
+      h(
+        "div",
+        { class: "provider-block" },
+        h("div", { class: "p-head" }, h("span", { text: `${prov.emoji} ${prov.label}` }), badge),
+        h(
+          "div",
+          { class: "secret-field" },
+          keyInput,
+          h("button", {
+            class: "btn btn-ghost btn-sm",
+            type: "button",
+            onclick: () => {
+              keyInput.value = "";
+              keyInput.dispatchEvent(new Event("input"));
+              toast("저장하면 이 키가 지워집니다.");
+            },
+            text: "지우기",
+          })
+        ),
+        h("div", { class: "field" }, h("label", { text: "모델" }), modelInput)
+      )
+    );
+  }
+
+  const autoBridge = switchRow({
+    title: "키 없는 AI를 부르면 콜 카드를 바로 열기",
+    desc: "끄면 대화에 '콜 카드 열기' 버튼만 남깁니다.",
+    checked: s.autoOpenBridge !== false,
+  });
+
+  openModal({
+    title: "설정",
+    wide: true,
+    body: [
+      h(
+        "div",
+        { class: "row-2" },
+        h("div", { class: "field" }, h("label", { text: "내 이름 (방에 보이는 이름)" }), nameInput),
+        h("div", { class: "field" }, h("label", { text: "테마" }), themeSelect)
+      ),
+      h("h3", { style: "font-size:13.5px;margin-top:4px", text: "AI 연결 (API 키)" }),
+      h("p", {
+        class: "notice",
+        html:
+          "키는 <strong>이 브라우저(localStorage)에만</strong> 저장되고 서버(저장소·Pages)로 가지 않습니다. " +
+          "공용 컴퓨터에서는 쓰지 마세요. 넣은 키의 사용료는 그 키의 계정에서 나갑니다.",
+      }),
+      ...blocks,
+      h("p", {
+        class: "help",
+        text: "키 발급: 제미나이는 aistudio.google.com/apikey (무료), OpenAI는 platform.openai.com/api-keys, Anthropic은 console.anthropic.com/settings/keys",
+      }),
+      autoBridge.el,
+      h("h3", { style: "font-size:13.5px;margin-top:4px", text: "데이터" }),
+      h(
+        "div",
+        { class: "row-3" },
+        h("button", {
+          class: "btn btn-outline btn-sm",
+          type: "button",
+          onclick: () => {
+            downloadText(
+              `cue-room-backup-${dateLabel(new Date().toISOString()).replace(/\./g, "")}.json`,
+              JSON.stringify(state, null, 2),
+              "application/json"
+            );
+          },
+          text: "JSON 내보내기",
+        }),
+        h("button", {
+          class: "btn btn-outline btn-sm",
+          type: "button",
+          onclick: () => importInput.click(),
+          text: "JSON 가져오기",
+        }),
+        h("button", {
+          class: "btn btn-danger btn-sm",
+          type: "button",
+          onclick: () =>
+            confirmDialog({
+              title: "모든 방과 대화를 지울까요?",
+              message: "이 브라우저의 큐룸 데이터가 전부 지워집니다. 되돌릴 수 없습니다. 먼저 JSON으로 내보내 두세요.",
+              confirmText: "전부 지우기",
+              danger: true,
+              onConfirm: () => {
+                repo.clear();
+                state = emptyState();
+                const fresh = createRoom({ presetKey: "blog", humanName: "광민" });
+                state.rooms.push(fresh);
+                state.currentRoomId = fresh.id;
+                save();
+                applyTheme();
+                closeModal();
+                renderAll();
+                toast("모든 데이터를 지웠습니다.");
+              },
+            }),
+          text: "전체 초기화",
+        })
+      ),
+      h("p", { class: "help", text: "큐룸 1차 프로토타입 · 저장 위치: 이 브라우저 localStorage (cue-room:v1)" }),
+    ],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const name = nameInput.value.trim() || "광민";
+          state.settings.humanName = name;
+          state.settings.theme = themeSelect.value;
+          state.settings.autoOpenBridge = autoBridge.get();
+          for (const id of Object.keys(keyInputs)) {
+            const value = keyInputs[id].value.trim();
+            if (value) state.settings.keys[id] = value;
+            else if (state.settings.keys[id]) delete state.settings.keys[id];
+            state.settings.models[id] = modelInputs[id].value.trim() || DEFAULT_SETTINGS.models[id];
+          }
+          for (const r of state.rooms) {
+            for (const p of r.participants) {
+              if (p.kind === "human" && p.name !== name && r.participants.filter((x) => x.kind === "human").length === 1) {
+                p.name = name;
+                p.emoji = name.slice(0, 1);
+              }
+            }
+          }
+          applyTheme();
+          save();
+          closeModal();
+          renderAll();
+          toast("설정을 저장했습니다.");
+        },
+        text: "저장",
+      }),
+    ],
+  });
+
+  const importInput = h("input", { type: "file", accept: "application/json,.json", hidden: true });
+  $("#modal-body").append(importInput);
+  importInput.addEventListener("change", async () => {
+    const file = importInput.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const next = normalizeState(JSON.parse(text));
+      if (!next.rooms.length) throw new Error("방이 없습니다.");
+      state = next;
+      save();
+      applyTheme();
+      closeModal();
+      renderAll();
+      toast("백업을 불러왔습니다.");
+    } catch (err) {
+      toast(`불러오지 못했습니다: ${err.message}`);
+    }
+  });
+}
+
+/* ── 콜 카드(복붙 브리지) ───────────────────────────── */
+function openBridge({ participantId, msgId = null, request = "", mode = "answer" }) {
+  const r = room();
+  const p = r?.participants.find((x) => x.id === participantId);
+  if (!r || !p) return;
+
+  const msg = msgId ? r.messages.find((m) => m.id === msgId) : null;
+  const state0 = {
+    request: request || lastHumanText(r) || "",
+    mode,
+    prompt: "",
+  };
+  ui.bridge = { participantId, msgId, state: state0 };
+
+  const promptArea = h("textarea", { class: "textarea mono", rows: "10", readonly: true });
+  const answerArea = h("textarea", {
+    class: "textarea",
+    rows: "6",
+    placeholder: `${p.name}에게 받은 답변을 여기에 붙여 넣으세요.`,
+  });
+  const requestInput = h("input", { class: "input", value: state0.request, placeholder: "무엇을 물어볼까요?" });
+
+  const rebuild = () => {
+    const req = requestInput.value.trim() || "(요청 없음)";
+    const prepared = preparePrompts({ room: r, participant: p, request: req, mode: state0.mode });
+    state0.prompt = prepared.card;
+    promptArea.value = prepared.card;
+  };
+
+  if (msg?.card) {
+    state0.prompt = msg.card;
+    promptArea.value = msg.card;
+  } else {
+    rebuild();
+  }
+
+  openModal({
+    title: `🔗 ${p.name}에게 직접 물어보기`,
+    wide: true,
+    body: [
+      h("p", {
+        class: "notice",
+        text:
+          "① 왼쪽 프롬프트를 복사해 " +
+          `${p.name} 앱(웹·모바일)에 붙여 넣으세요. ② 받은 답변을 복사해 아래에 붙여 넣고 [방에 올리기]를 누르면 ` +
+          `${p.name} 이름으로 이 방에 남습니다.`,
+      }),
+      h("div", { class: "field" }, h("label", { text: "요청" }), requestInput),
+      h(
+        "div",
+        { class: "row" },
+        h("button", { class: "btn btn-outline btn-sm", type: "button", onclick: rebuild, text: "프롬프트 다시 만들기" }),
+        h("button", {
+          class: "btn btn-outline btn-sm",
+          type: "button",
+          onclick: async () => {
+            const ok = await copyText(promptArea.value);
+            toast(ok ? "프롬프트를 복사했습니다." : "복사하지 못했습니다. 직접 선택해 복사해 주세요.");
+          },
+          text: "프롬프트 복사",
+        })
+      ),
+      h("div", { class: "field" }, h("label", { text: "보낼 프롬프트" }), promptArea),
+      h("div", { class: "field" }, h("label", { text: "받은 답변 붙여넣기" }), answerArea),
+    ],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "닫기" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const answer = answerArea.value.trim();
+          if (!answer) return toast("답변을 붙여 넣어 주세요.");
+          if (msg) {
+            Object.assign(msg, { text: answer, status: "sent", via: "bridge", error: null, card: null });
+          } else {
+            r.messages.push(
+              createMessage({
+                roomId: r.id,
+                authorId: p.id,
+                authorName: p.name,
+                authorEmoji: p.emoji,
+                kind: "ai",
+                text: answer,
+                via: "bridge",
+                provider: p.provider,
+              })
+            );
+          }
+          touchRoom(r);
+          renderTranscript();
+          closeModal();
+          toast(`${p.name} 답변을 방에 올렸습니다.`);
+        },
+        text: "방에 올리기",
+      }),
+    ],
+  });
+}
+
+function lastHumanText(r) {
+  for (let i = r.messages.length - 1; i >= 0; i -= 1) {
+    const m = r.messages[i];
+    if (m.kind === "text" && m.text) return stripMentions(m.text, r.participants);
+  }
+  return "";
+}
+
+/* ── 토스트 ─────────────────────────────────────────── */
+let toastTimer = null;
+function toast(message) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 3200);
+}
+
+/* ── 시작 ───────────────────────────────────────────── */
+boot();
