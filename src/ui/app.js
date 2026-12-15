@@ -64,6 +64,19 @@ function boot() {
     save();
   }
 
+  // 지난번에 앱을 닫아 '답변 준비 중'으로 남은 메시지는 다시 시도할 수 있게 돌려 놓습니다.
+  let stale = 0;
+  for (const r of state.rooms) {
+    for (const m of r.messages) {
+      if (m.status === "pending") {
+        m.status = "error";
+        m.error = "앱이 닫혀 답변을 받지 못했습니다. '다시 시도'를 누르면 다시 부릅니다.";
+        stale += 1;
+      }
+    }
+  }
+  if (stale) save();
+
   const fromHash = readHashRoom();
   if (fromHash && state.rooms.some((r) => r.id === fromHash)) state.currentRoomId = fromHash;
   if (!room()) state.currentRoomId = state.rooms[0]?.id || null;
@@ -509,7 +522,9 @@ function bindEvents() {
       else if (ui.menuOpen) hideRoomMenu();
       else closePanels();
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") handleSend();
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      if ($("#modal-root").hidden) handleSend();
+    }
   });
 
   window.addEventListener("hashchange", () => {
@@ -737,10 +752,31 @@ function retryMessage(msg) {
   const p = r?.participants.find((x) => x.id === msg.authorId);
   if (!r || !p) return;
   if (ui.busy) return toast("아직 답변을 받는 중입니다.");
-  const idx = r.messages.findIndex((m) => m.id === msg.id);
-  if (idx >= 0) r.messages.splice(idx, 1);
+
+  r.messages = r.messages.filter((m) => m.id !== msg.id);
   renderTranscript();
-  runAnswers({ request: msg.request || "", targets: [p], planText: msg.planText || "" });
+
+  const mode = msg.mode || "answer";
+  ui.abort = new AbortController();
+  setBusy(true);
+  const runner = makeRunner(r);
+  (async () => {
+    try {
+      const retried = await runner.runOne(p, {
+        request: msg.request || "",
+        mode,
+        planText: msg.planText || "",
+        targets: msg.targets || [],
+      });
+      maybeOpenBridge([retried]);
+    } finally {
+      setBusy(false);
+      ui.abort = null;
+      save();
+      renderHeader();
+      renderCrew();
+    }
+  })();
 }
 
 function addSystemMessage(text) {
@@ -848,6 +884,11 @@ async function handleRoomMenu(action) {
         save();
         closeModal();
         renderAll();
+        try {
+          history.replaceState(null, "", `#room=${state.currentRoomId}`);
+        } catch {
+          /* 무시 */
+        }
         toast("방을 삭제했습니다.");
       },
     });
