@@ -1,6 +1,6 @@
 /* =========================================================
    CUE ROOM — 큐룸
-   광민 님의 AI 작업실 · 스타일시트
+   큐룸 AI 작업실 · 스타일시트
    ========================================================= */
 
 :root {
@@ -351,6 +351,8 @@ ul { margin: 0; padding: 0; list-style: none; }
 .msg-card .row { display: flex; gap: 8px; flex-wrap: wrap; }
 .msg-round { margin-top: 8px; }
 .msg-missing { color: var(--accent); }
+
+.role-reset { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 
 /* ── 👑 라운드 막대 ───────────────────────────────── */
 .round-bar {

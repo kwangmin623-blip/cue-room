@@ -19,6 +19,7 @@ import {
   createRoom,
   findParticipant,
   leadAi,
+  libraryRolePrompt,
   participantFromLibrary,
 } from "../core/models.js";
 import {
@@ -242,7 +243,7 @@ function renderAll() {
 }
 
 function renderMe() {
-  const name = state.settings.humanName || "광민";
+  const name = state.settings.humanName || "나";
   $("#me-name").textContent = name;
   $("#me-avatar").textContent = name.slice(0, 1) || "나";
   const sub = $("#me-sub");
@@ -1677,6 +1678,7 @@ function openParticipantEditor(participantId) {
         { class: "field" },
         h("label", { text: "역할 프롬프트" }),
         roleInput,
+        roleResetRow(p, roleInput),
         h("span", {
           class: "help",
           text: "이 AI가 어떤 관점으로 답할지 정합니다. AI 앱에 붙여 넣는 콜 카드에 그대로 들어갑니다.",
@@ -1746,6 +1748,30 @@ function openParticipantEditor(participantId) {
       }),
     ],
   });
+}
+
+/**
+ * 기본 목록에서 온 AI의 역할이 지금 기본 역할과 다르면 안내와 '기본 역할로 되돌리기'를 보여 줍니다.
+ * (옛 방의 역할은 직접 고친 것일 수 있어 자동으로 덮지 않습니다. 누르면 입력칸만 바뀌고 [저장]해야 반영됩니다.)
+ */
+function roleResetRow(p, roleInput) {
+  const base = libraryRolePrompt(p.libraryKey);
+  if (!base || (p.rolePrompt || "").trim() === base) return null;
+  const note = h("span", {
+    class: "help",
+    text: "기본 역할 문구가 바뀌었거나 직접 고친 문구입니다. 지금 기본 역할로 바꾸려면 되돌리기를 누른 뒤 저장하세요.",
+  });
+  const btn = h("button", {
+    class: "btn btn-outline btn-xs",
+    type: "button",
+    text: "기본 역할로 되돌리기",
+    onclick: () => {
+      roleInput.value = base;
+      roleInput.focus();
+      toast("기본 역할을 넣었습니다. [저장]을 눌러야 바뀝니다.");
+    },
+  });
+  return h("div", { class: "row role-reset" }, btn, note);
 }
 
 function switchRow({ title, desc, checked }) {
@@ -1949,7 +1975,7 @@ function openSettings() {
               onConfirm: () => {
                 repo.clear();
                 const next = emptyState();
-                const fresh = createRoom({ presetKey: "blog", humanName: "광민" });
+                const fresh = createRoom({ presetKey: "blog", humanName: "나" });
                 next.rooms.push(fresh);
                 next.currentRoomId = fresh.id;
                 replaceState(next);
@@ -1974,7 +2000,7 @@ function openSettings() {
         class: "btn btn-primary",
         type: "button",
         onclick: () => {
-          const name = nameInput.value.trim() || "광민";
+          const name = nameInput.value.trim() || "나";
           const wasRemembered = state.settings.rememberKeys === true;
           state.settings.humanName = name;
           state.settings.theme = themeSelect.value;
