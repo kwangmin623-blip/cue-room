@@ -16,7 +16,7 @@ index.html · assets/styles.css
         │
    src/ui/app.js ────────────── 화면 · 이벤트 · 모달 · 방/참가자 편집
         │  (state, ui)
-        ├── src/ui/markdown.js   AI 답변 렌더 (HTML 이스케이프)
+        ├── src/ui/markdown.js   AI 답변 렌더 (HTML 이스케이프, 표·링크)
         ├── src/ui/dom.js        DOM 도우미 (h, copy, download)
         │
    src/core/models.js            Room · Participant · Message · AIProvider 정의
@@ -219,6 +219,7 @@ createLocalRepository(storage) → { kind, load(), save(state), clear() }
 | 위험 | 지금의 처리 |
 | --- | --- |
 | AI 답변에 섞인 HTML/스크립트 | `markdown.js`가 **먼저 이스케이프**한 뒤 마크다운만 적용. `<script>`는 글자로 보임 |
+| 답 안의 링크 | `http`·`https`·`mailto`만 링크로 만들고(`javascript:`·`data:`는 글자로), 새 탭 + `rel="noopener noreferrer nofollow"`. 주소는 이스케이프된 `" < > '`에서 끊어 속성 밖으로 새지 않음 |
 | API 키 노출 | 기본은 탭을 닫으면 지워지는 sessionStorage, '이 기기에 키 기억하기'를 켤 때만 localStorage(별도 칸 `cue-room:v1:keys`). 대화 본문·JSON 내보내기에는 기본으로 넣지 않음. 서버·저장소·로그로 보내지 않음 |
 | 키를 남에게 보이는 화면 | 키 입력칸은 `type=password`, 화면 캡처에도 마스킹 |
 | CORS | 각 회사가 허용하는 방식만 사용. 실패하면 복붙 브리지로 안내 |

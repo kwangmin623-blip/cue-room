@@ -741,3 +741,13 @@ html[data-theme="light"] .btn-primary {
 .choice:has(input:checked) { border-color: var(--accent); background: var(--panel-2); }
 .choice .choice-label { font-weight: 600; }
 .choice .help { grid-column: 2; }
+
+/* 답 안의 표·링크 */
+.msg-text .md-table { overflow-x: auto; margin: 0 0 8px; max-width: 100%; }
+.msg-text table { border-collapse: collapse; font-size: 13.5px; min-width: 60%; }
+.msg-text th, .msg-text td {
+  border: 1px solid var(--line); padding: 5px 9px; text-align: left; vertical-align: top;
+  overflow-wrap: normal; word-break: keep-all;
+}
+.msg-text th { background: var(--panel-2); color: var(--text); font-weight: 600; }
+.msg-text a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
