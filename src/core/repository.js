@@ -124,6 +124,27 @@ function sortByTime(messages) {
 }
 
 /**
+ * 같은 방의 라운드 상태를 합칩니다.
+ *  - 다른 라운드면 나중에 시작한 것.
+ *  - 같은 라운드면 건너뛴 답·분배 없이 진행·맡은 AI를 합치고, 한쪽이 끝냈거나(done) 내려놨으면(cancelled) 그것을 따릅니다.
+ *  - 이 탭의 객체를 고쳐 쓰므로, 실행 중인 라운드가 붙잡은 객체도 같이 바뀝니다.
+ */
+export function mergeRound(mine, theirs) {
+  if (!mine) return theirs || null;
+  if (!theirs) return mine;
+  if (mine.id !== theirs.id) return String(theirs.startedAt) > String(mine.startedAt) ? theirs : mine;
+  const ended = [mine, theirs].find((x) => x.status !== "active");
+  Object.assign(mine, {
+    status: ended ? ended.status : "active",
+    assignees: mine.assignees || theirs.assignees || null,
+    planless: Boolean(mine.planless || theirs.planless),
+    skipped: [...new Set([...(mine.skipped || []), ...(theirs.skipped || [])])],
+    updatedAt: String(theirs.updatedAt) > String(mine.updatedAt) ? theirs.updatedAt : mine.updatedAt,
+  });
+  return mine;
+}
+
+/**
  * 다른 탭이 저장한 상태(theirs)와 이 탭의 상태(mine)를 합칩니다.
  *  - 이 탭에서 바꾼 방(dirtyRoomIds)은 이 탭의 방 객체를 그대로 쓰고(실행 중인 답변이 그 객체를 붙잡고 있음),
  *    다른 탭에만 있는 메시지를 시간순으로 끼워 넣습니다.
@@ -150,7 +171,15 @@ export function mergeStates(
     if (m && dirty.has(t.id)) {
       const known = new Set(m.messages.map((x) => x.id));
       const extra = t.messages.filter((x) => !known.has(x.id) && !deleted.has(x.id));
+      // 다른 탭에서 받은 답(콜 카드 올리기·다시 시도)은 이 탭의 대기 메시지에 반영합니다.
+      // 이 탭이 지금 받는 중(pending)인 메시지는 실행기가 붙잡고 있으므로 건드리지 않습니다.
+      const theirsById = new Map(t.messages.map((x) => [x.id, x]));
+      for (const x of m.messages) {
+        const y = theirsById.get(x.id);
+        if (y && y.status === "sent" && x.status !== "sent" && x.status !== "pending") Object.assign(x, y);
+      }
       if (extra.length) m.messages = sortByTime([...m.messages, ...extra]);
+      m.round = mergeRound(m.round, t.round);
       rooms.push(m);
     } else {
       rooms.push(t);

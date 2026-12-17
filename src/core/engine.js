@@ -49,11 +49,12 @@ export function preparePrompts({
   targets = [],
   beforeId = null,
   excludeIds = [],
+  missing = [],
 }) {
   const system = buildSystemPrompt(participant, room);
   // excludeIds: [요청]·[큐 콜러의 분배]로 따로 들어가는 메시지는 대화 기록에서 빼 두 번 들어가지 않게 합니다.
   const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS, beforeId, excludeIds });
-  const user = buildUserPrompt({ mode, request, transcript, planText, targets });
+  const user = buildUserPrompt({ mode, request, transcript, planText, targets, missing });
   const card = buildCallCard({ participant, system, user, mode });
   return { system, user, card };
 }
@@ -73,6 +74,7 @@ export async function callAI({
   signal,
   beforeId = null,
   excludeIds = [],
+  missing = [],
 }) {
   const route = resolveRoute(participant, settings);
   const { system, user, card } = preparePrompts({
@@ -84,6 +86,7 @@ export async function callAI({
     targets,
     beforeId,
     excludeIds,
+    missing,
   });
 
   if (route.mode === "bridge") throw new BridgeNeeded(route.reason, card);
@@ -126,6 +129,7 @@ export function cardForMessage(room, message, participant) {
     targets: message.targets || [],
     beforeId: message.id,
     excludeIds: message.contextExcludeIds || [],
+    missing: message.missing || [],
   }).card;
 }
 
@@ -135,7 +139,10 @@ export function cardForMessage(room, message, participant) {
 export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
   const stopped = () => Boolean(signal?.aborted);
 
-  async function runOne(participant, { request, mode = "answer", planText = "", targets = [], excludeIds = [] }) {
+  async function runOne(
+    participant,
+    { request, mode = "answer", planText = "", targets = [], excludeIds = [], roundId = null, missing = [] }
+  ) {
     const message = createMessage({
       roomId: room.id,
       authorId: participant.id,
@@ -152,6 +159,8 @@ export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
     message.planText = planText;
     message.targets = targets;
     message.contextExcludeIds = excludeIds;
+    message.roundId = roundId;
+    message.missing = missing;
     onAdd(message);
     const patch = (fields) => {
       Object.assign(message, fields);
@@ -176,6 +185,7 @@ export function createRunner({ room, settings, signal, onAdd, onUpdate }) {
         signal,
         beforeId: message.id,
         excludeIds,
+        missing,
       });
       patch({
         text: result.text,

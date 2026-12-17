@@ -111,6 +111,7 @@ export function buildUserPrompt({
   transcript,
   planText = "",
   targets = [],
+  missing = [],
 } = {}) {
   const blocks = [];
   blocks.push(`[요청]\n${(request || "").trim() || "(요청 없음)"}`);
@@ -124,6 +125,12 @@ export function buildUserPrompt({
   }
   if (mode === "plan") {
     blocks.push(`[일 분배 지시]\n이 요청을 참가자별로 나눠라. 겹치는 일은 만들지 않는다.\n${OUTPUT_PLAN}`);
+  }
+  if (mode === "summary" && missing.length) {
+    blocks.push(
+      `[빠진 답]\n${missing.join(", ")} — 이 답 없이 정리하기로 했다. ` +
+        "'## 남은 확인'에 빠진 답이 있다고 이름과 함께 적고, 그 답이 있었다고 가정해 내용을 만들지 않는다."
+    );
   }
   if (mode === "summary") {
     blocks.push(`[정리 지시]\n지금까지 나온 답을 하나의 결론으로 묶어라.\n${OUTPUT_SUMMARY}`);

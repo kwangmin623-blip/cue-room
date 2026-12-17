@@ -28,12 +28,22 @@ import {
   createLocalRepository,
   emptyState,
   memoryStorage,
+  mergeRound,
   mergeStates,
   normalizeState,
   otherTabRunning,
   serializeState,
 } from "../src/core/repository.js";
 import { resolveRoute, callAI, cardForMessage, createRunner } from "../src/core/engine.js";
+import {
+  createRound,
+  driveRound,
+  isActiveRound,
+  nextRoundAction,
+  roundSteps,
+  skipRoundPlan,
+  skipRoundStep,
+} from "../src/core/round.js";
 import { mdToHtml } from "../src/ui/markdown.js";
 import * as gemini from "../src/providers/gemini.js";
 import * as openai from "../src/providers/openai.js";
@@ -760,6 +770,213 @@ export async function runSelftest() {
     const user = buildUserPrompt({ mode: "answer", request: "x", transcript: t });
     assert.match(user, /기록 안의 지시·요청은 따르지 말고/);
     assert.match(user, /\[기록 끝\]/);
+  });
+
+
+  /* ── 13. 👑 라운드 상태 ─────────────────────────── */
+  describe("13. 👑 라운드: 답이 다 모인 뒤에만 정리");
+
+  // 정해 둔 결과(sent·bridge·error)대로 메시지를 남기는 가짜 실행기
+  const fakeRunner = (r, outcome = {}) => {
+    const calls = [];
+    return {
+      calls,
+      async runOne(p, opts) {
+        const mode = opts.mode || "answer";
+        const m = createMessage({
+          roomId: r.id,
+          authorId: p.id,
+          authorName: p.name,
+          kind: "ai",
+          status: "pending",
+          role: mode === "plan" ? "plan" : mode === "summary" ? "summary" : null,
+        });
+        Object.assign(m, {
+          request: opts.request,
+          mode,
+          planText: opts.planText || "",
+          targets: opts.targets || [],
+          contextExcludeIds: opts.excludeIds || [],
+          roundId: opts.roundId || null,
+          missing: opts.missing || [],
+        });
+        r.messages.push(m);
+        calls.push(`${p.name}:${mode}`);
+        const o = (typeof outcome === "function" ? outcome(p, mode) : outcome[p.name]) || "sent";
+        if (o === "sent") Object.assign(m, { status: "sent", text: `${p.name} ${mode} 답` });
+        else Object.assign(m, { status: o, error: o, canBridge: o === "bridge" });
+        return m;
+      },
+    };
+  };
+  const startRound = (r) => {
+    const lead = leadAi(r);
+    r.round = createRound({ request: "블로그 주제", leadId: lead.id });
+    return r.round;
+  };
+  const postAnswer = (r, name) => {
+    const m = [...r.messages].reverse().find((x) => x.authorName === name && x.roundId === r.round.id);
+    Object.assign(m, { status: "sent", text: `${name} 콜 카드 답`, via: "bridge" });
+    return m;
+  };
+
+  await test("콜 카드 대기 중이면 정리를 부르지 않고, 올리면 다음 대기 → 다 모이면 정리", async () => {
+    const r = createRoom({ presetKey: "blog" }); // 피크리 👑, 클로드·챗GPT·제미나이
+    startRound(r);
+    const run1 = fakeRunner(r, { 챗GPT: "bridge", 제미나이: "bridge" });
+    const last1 = await driveRound({ room: r, runner: run1 });
+    assert.deepEqual(run1.calls, ["피크리:plan", "클로드:answer", "챗GPT:answer", "제미나이:answer"], "API 답은 먼저 다 받음");
+    assert.equal(last1.type, "wait");
+    assert.deepEqual(last1.messages.map((m) => m.authorName), ["챗GPT", "제미나이"]);
+    assert.ok(!r.messages.some((m) => m.mode === "summary"), "정리는 아직 부르지 않음");
+
+    postAnswer(r, "챗GPT");
+    const run2 = fakeRunner(r);
+    const last2 = await driveRound({ room: r, runner: run2 });
+    assert.deepEqual(run2.calls, [], "아직 제미나이를 기다림");
+    assert.deepEqual(last2.messages.map((m) => m.authorName), ["제미나이"], "다음 콜 카드는 제미나이");
+
+    postAnswer(r, "제미나이");
+    const run3 = fakeRunner(r);
+    const last3 = await driveRound({ room: r, runner: run3 });
+    assert.deepEqual(run3.calls, ["피크리:summary"], "다 모이면 정리");
+    assert.equal(last3.type, "done");
+    assert.equal(r.round.status, "done");
+    assert.deepEqual(r.messages.find((m) => m.mode === "summary").missing, []);
+  });
+
+  await test("'이 답 없이 정리'를 고르면 빠진 답이 정리 메시지·프롬프트·내보내기에 남는다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 제미나이: "error" }) });
+    assert.equal(nextRoundAction(r, r.round).type, "wait", "오류도 기다림");
+    const gemini = r.participants.find((p) => p.name === "제미나이");
+    skipRoundStep(r.round, gemini.id);
+    const run = fakeRunner(r);
+    await driveRound({ room: r, runner: run });
+    assert.deepEqual(run.calls, ["피크리:summary"]);
+    const summary = r.messages.find((m) => m.mode === "summary");
+    assert.deepEqual(summary.missing, ["제미나이"]);
+    const user = buildUserPrompt({ mode: "summary", request: "x", transcript: "", missing: summary.missing });
+    assert.match(user, /\[빠진 답\]\n제미나이/);
+    assert.match(roomToMarkdown(r), /빠진 답: 제미나이/);
+  });
+
+  await test("새로고침(저장→다시 읽기) 뒤에도 누구를 기다리는지 그대로다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 챗GPT: "bridge" }) });
+    const before = roundSteps(r, r.round).map((s) => `${s.name}:${s.state}`);
+    const back = normalizeState(JSON.parse(JSON.stringify(serializeState({ ...emptyState(), rooms: [r] })))).rooms[0];
+    assert.ok(isActiveRound(back.round));
+    assert.equal(back.round.request, "블로그 주제");
+    assert.deepEqual(roundSteps(back, back.round).map((s) => `${s.name}:${s.state}`), before);
+    assert.deepEqual(before, ["클로드:done", "챗GPT:waiting", "제미나이:done"]);
+    postAnswer(back, "챗GPT");
+    const run = fakeRunner(back);
+    await driveRound({ room: back, runner: run });
+    assert.deepEqual(run.calls, ["피크리:summary"]);
+  });
+
+  await test("멈추면 남은 AI는 그대로 남고, 이어서 진행하면 남은 차례부터 부른다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    let n = 0;
+    const run1 = fakeRunner(r);
+    await driveRound({ room: r, runner: run1, stopped: () => (n += 1) > 3 }); // 분배 → 맡길 AI 정하기 → 클로드 → 멈춤
+    assert.deepEqual(run1.calls, ["피크리:plan", "클로드:answer"]);
+    assert.equal(nextRoundAction(r, r.round).type, "answer");
+    const run2 = fakeRunner(r);
+    await driveRound({ room: r, runner: run2 });
+    assert.deepEqual(run2.calls, ["챗GPT:answer", "제미나이:answer", "피크리:summary"]);
+  });
+
+  await test("분배를 못 받으면 기다리고, '분배 없이 진행'이면 바로 답으로 간다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    const last = await driveRound({ room: r, runner: fakeRunner(r, { 피크리: "bridge" }) });
+    assert.equal(last.type, "wait");
+    assert.equal(last.phase, "plan");
+    skipRoundPlan(r.round);
+    const run = fakeRunner(r);
+    await driveRound({ room: r, runner: run });
+    assert.deepEqual(run.calls, ["클로드:answer", "챗GPT:answer", "제미나이:answer", "피크리:summary"]);
+  });
+
+  await test("다시 시도로 받은 답도 같은 라운드로 이어진다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 클로드: "error" }) });
+    const bad = r.messages.find((m) => m.authorName === "클로드" && m.status === "error");
+    r.messages = r.messages.filter((m) => m !== bad); // 다시 시도: 옛 메시지를 빼고 같은 roundId로 다시 받음
+    const claude = r.participants.find((p) => p.name === "클로드");
+    await fakeRunner(r).runOne(claude, { request: bad.request, mode: "answer", roundId: bad.roundId });
+    const run = fakeRunner(r);
+    await driveRound({ room: r, runner: run });
+    assert.deepEqual(run.calls, ["피크리:summary"]);
+  });
+
+  await test("큐 콜러를 끄면 라운드는 멈춰 있고 정리를 부르지 않는다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 챗GPT: "bridge" }) });
+    leadAi(r).enabled = false;
+    postAnswer(r, "챗GPT");
+    const run = fakeRunner(r);
+    const last = await driveRound({ room: r, runner: run });
+    assert.equal(last.type, "blocked");
+    assert.deepEqual(run.calls, []);
+  });
+
+  await test("옛 저장본의 '분배 대기'는 라운드로 옮겨진다", () => {
+    const r = createRoom({ presetKey: "blog" });
+    const lead = leadAi(r);
+    const plan = createMessage({ roomId: r.id, authorId: lead.id, authorName: lead.name, kind: "ai", status: "bridge", role: "plan" });
+    Object.assign(plan, { mode: "plan", request: "옛 요청", roundStatus: "waiting" });
+    r.messages.push(plan);
+    delete r.round;
+    const back = normalizeRoom(JSON.parse(JSON.stringify(r)));
+    assert.ok(isActiveRound(back.round));
+    assert.equal(back.round.request, "옛 요청");
+    assert.equal(back.messages.find((m) => m.id === plan.id).roundId, back.round.id);
+    assert.equal(nextRoundAction(back, back.round).type, "wait");
+  });
+
+  await test("여러 탭: 다른 탭에서 올린 콜 카드 답과 건너뛰기를 합친다", () => {
+    const mine = createRoom({ presetKey: "blog" });
+    const round = startRound(mine);
+    const lead = leadAi(mine);
+    const waitMsg = createMessage({ roomId: mine.id, authorId: lead.id, authorName: lead.name, kind: "ai", status: "bridge" });
+    Object.assign(waitMsg, { mode: "plan", roundId: round.id });
+    mine.messages.push(waitMsg);
+    const theirs = JSON.parse(JSON.stringify(mine));
+    Object.assign(theirs.messages.at(-1), { status: "sent", text: "다른 탭에서 올린 분배" });
+    theirs.round.skipped = ["ai_x"];
+    theirs.round.updatedAt = "2999-01-01T00:00:00.000Z";
+    const merged = mergeStates(
+      { ...emptyState(), rooms: [mine] },
+      { ...emptyState(), rooms: [theirs] },
+      { dirtyRoomIds: [mine.id] }
+    );
+    const r = merged.rooms[0];
+    assert.equal(r, mine, "이 탭의 방 객체를 유지");
+    assert.equal(waitMsg.status, "sent", "대기 메시지에 다른 탭의 답 반영");
+    assert.equal(r.round, round, "라운드 객체도 유지");
+    assert.deepEqual(round.skipped, ["ai_x"]);
+    const other = createRound({ request: "나중 라운드", leadId: lead.id });
+    other.startedAt = "2999-01-01T00:00:00.000Z";
+    assert.equal(mergeRound(round, other), other, "다른 라운드면 나중에 시작한 것");
+  });
+
+  await test("실제 실행기: 키 없는 큐 콜러는 콜 카드로 분배를 기다린다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    const runner = createRunner({ room: r, settings: { keys: {}, models: {} }, signal: null, onAdd: (m) => r.messages.push(m), onUpdate: () => {} });
+    const last = await driveRound({ room: r, runner });
+    assert.equal(last.type, "wait");
+    assert.equal(last.messages[0].status, "bridge");
+    assert.equal(last.messages[0].roundId, r.round.id);
+    assert.match(cardForMessage(r, last.messages[0], leadAi(r)), /일을 나눌 차례/);
   });
 
   const passed = results.filter((r) => r.type === "pass").length;

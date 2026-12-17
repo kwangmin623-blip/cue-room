@@ -21,6 +21,7 @@ index.html · assets/styles.css
         │
    src/core/models.js            Room · Participant · Message · AIProvider 정의
    src/core/engine.js            resolveRoute → callAI → createRunner
+        ├── src/core/round.js    👑 라운드 상태 · 다음 할 일 판단 · driveRound
         ├── src/core/prompt.js   시스템 프롬프트 · 사용자 프롬프트 · 콜 카드
         ├── src/core/mentions.js @이름 / @all 해석
         ├── src/core/export.js   .md / 평문 내보내기
@@ -50,6 +51,23 @@ index.html · assets/styles.css
 | `participants` | Participant[] | 사람 + AI |
 | `messages` | Message[] | 대화 |
 | `settings` | `{ retentionDays, autoLead }` | 보관기간(2차), 자동 분배 |
+| `round` | Round \| null | 진행 중(또는 마지막) 👑 라운드 (v4) |
+
+### Round (v4)
+
+| 필드 | 타입 | 설명 |
+| --- | --- | --- |
+| `id` | string | `round_...`. 이 라운드에서 만든 메시지는 `message.roundId`로 묶입니다 |
+| `request` | string | 라운드 요청 |
+| `leadId` | string | 👑 큐 콜러 |
+| `excludeIds` | string[] | [요청]으로 따로 들어가 대화 기록에서 뺄 메시지 |
+| `status` | `active` \| `done` \| `cancelled` | |
+| `assignees` | string[] \| null | 답할 AI(순서대로). 분배를 받기 전에는 `null` |
+| `planless` | boolean | '분배 없이 진행' |
+| `skipped` | string[] | '이 답 없이' 넘긴 AI |
+
+단계가 끝났는지는 따로 저장하지 않고 `roundId`가 붙은 메시지의 상태(`sent`·`bridge`·`error`·`pending`)로 판단합니다(`nextRoundAction()`).
+그래서 새로고침·다시 시도·여러 탭 합치기 뒤에도 메시지만 맞으면 라운드가 어긋나지 않습니다.
 
 ### Participant
 
@@ -81,6 +99,8 @@ index.html · assets/styles.css
 | `error` | string \| null | 실패 사유 |
 | `card` | string \| null | 이 답을 받기 위한 콜 카드 프롬프트 |
 | `request` / `mode` / `planText` / `targets` | | '다시 시도'에 필요한 원래 요청 |
+| `roundId` | string \| null | 👑 라운드에서 만든 메시지 (v4) |
+| `missing` | string[] | 정리 메시지만: 이 답 없이 정리한 AI 이름 (v4) |
 | `createdAt` | ISO string | |
 
 ### AIProvider
@@ -113,13 +133,20 @@ index.html · assets/styles.css
 
 ```
 runLeadRound(request)
-  ├ runner.runOne(lead, mode:'plan')      → ① 일 분배 (role: plan)
-  ├ for target of 다른 AI들:
-  │    runner.runOne(target, mode:'answer', planText: 분배문)
-  └ runner.runOne(lead, mode:'summary')   → 👑 정리 (role: summary)
+  ├ room.round = createRound()            → 라운드 상태 저장
+  └ driveRound()  (core/round.js) — nextRoundAction()이 정한 차례를 할 수 있는 데까지
+       plan    → runner.runOne(lead, mode:'plan')      ① 일 분배 (role: plan)
+       settle  → settleRound()                          답할 AI 확정
+       answer  → runner.runOne(ai, mode:'answer', planText: 분배문)
+       wait    → 콜 카드·오류·멈춤으로 기다리는 답이 있으면 멈춤(카드 열기)
+       summary → runner.runOne(lead, mode:'summary', missing)   ③ 정리 (role: summary)
+       done    → round.status = 'done'
 ```
 
-- 분배를 받지 못하면(키 없음·실패) **다른 AI들은 요청만으로 답하고**, 정리는 생략합니다. 대신 안내 메시지를 남깁니다.
+- **맡긴 답이 다 모이기 전에는 정리하지 않습니다.** 콜 카드를 기다리는 AI가 있어도 아직 안 부른 AI는 먼저 부르고, 카드 답을 올리면(`resumeRound`) 다음 카드를 열거나 정리로 이어 갑니다.
+- 분배를 받지 못하면 라운드는 분배를 기다립니다. '분배 없이 진행'을 고르면 방의 AI들이 요청만으로 답합니다.
+- 답을 못 받으면 '이 답 없이 진행/정리'를 고를 수 있고, 정리 메시지·프롬프트·내보내기에 빠진 답이 남습니다.
+- 입력창 위 **라운드 막대**가 누가 답했고 누구를 기다리는지, 다음에 누를 버튼(콜 카드 열기·다시 시도·이어서 진행·라운드 끝내기)을 보여 줍니다.
 - 한 번의 라운드는 **순서대로** 실행합니다. 여러 AI가 동시에 떠들지 않게 하는 것이 큐 콜러의 목적이기 때문입니다.
 - 호출이 끝나면 `maybeOpenBridge()`가 첫 번째 콜 카드를 자동으로 열어 줍니다(설정에서 끌 수 있음).
 

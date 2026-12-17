@@ -34,6 +34,10 @@ export function roomToMarkdown(room) {
     lines.push("");
     lines.push(m.text.trim());
     lines.push("");
+    if (m.mode === "summary" && m.missing?.length) {
+      lines.push(`> ⚠ 빠진 답: ${m.missing.join(", ")} — 이 답 없이 정리했습니다.`);
+      lines.push("");
+    }
   }
   return lines.join("\n").trimEnd() + "\n";
 }
