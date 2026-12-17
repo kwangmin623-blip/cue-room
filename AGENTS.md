@@ -37,6 +37,7 @@ node scripts/selftest.mjs
 ```
 
 - PR을 올리기 전에 **자체 점검 페이지가 전부 통과**해야 합니다.
+- PR을 올리면 GitHub Actions `selftest`가 자동으로 돕니다(`node --check` 전체, `node scripts/selftest.mjs`, API 키 모양 검사). 빨간불이면 병합하지 않습니다.
 - 손으로 확인할 것: 방 만들기 → `@이름` 전송 → 👑 큐 콜러 → 콜 카드 열기/답 붙여넣기 → `.md` 내보내기 → 새로고침 후 대화 유지 → 폰 너비(≤560px) 레이아웃.
 
 ## 4. PR 형식

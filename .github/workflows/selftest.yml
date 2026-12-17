@@ -1,0 +1,48 @@
+# 자체 점검을 GitHub에서 자동으로 돌립니다.
+# - 모든 PR(쌓인 PR 포함)과 main에 푸시할 때
+# - 빌드 없음: node만 있으면 됩니다(의존성 설치 없음)
+name: selftest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 문법 검사 (node --check)
+        run: git ls-files '*.js' '*.mjs' | xargs -n1 node --check
+
+      - name: 자체 점검 (node scripts/selftest.mjs)
+        run: node scripts/selftest.mjs
+
+      - name: API 키처럼 보이는 글자가 저장소에 없는지
+        if: matrix.node == 22
+        run: |
+          # 실제 키 모양(길이까지)만 찾습니다. 'sk-ant-test' 같은 테스트 글자와 'AIza...' 자리표시는 걸리지 않습니다.
+          if git grep -nE 'AIza[0-9A-Za-z_-]{35}|sk-ant-[A-Za-z0-9_-]{30,}|sk-(proj-)?[A-Za-z0-9]{32,}' -- . ':!*.md'; then
+            echo "::error::API 키처럼 보이는 글자가 있습니다. 저장소에 키를 넣지 마세요."
+            exit 1
+          fi
+          echo "키처럼 보이는 글자 없음"
