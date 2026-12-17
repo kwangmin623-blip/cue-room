@@ -9,7 +9,7 @@
 import { uid, nowIso } from "./id.js";
 import { migrateLegacyRound, normalizeRound } from "./round.js";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 export const MAX_PARTICIPANTS = 12;
 export const MAX_CONTEXT_CHARS = 7000;
 
@@ -25,7 +25,7 @@ export const PROVIDERS = {
 /** 방에 부를 수 있는 AI 기본 목록 */
 export const AI_LIBRARY = [
   {
-    key: "pickle",
+    key: "pikri",
     name: "피크리",
     emoji: "🥒",
     provider: "bridge",
@@ -43,7 +43,7 @@ export const AI_LIBRARY = [
     model: "",
     blurb: "인스타·클립·쇼츠 글감과 카드뉴스 문구",
     rolePrompt:
-      "너는 광민 님의 SNS 담당 AI '말랑이'다. 인스타그램·네이버 클립·유튜브 쇼츠에 쓸 글감과 카드뉴스 문구를 짧고 감각적으로 뽑는다. " +
+      "너는 이 작업실 주인의 SNS 담당 AI '말랑이'다. 인스타그램·네이버 클립·유튜브 쇼츠에 쓸 글감과 카드뉴스 문구를 짧고 감각적으로 뽑는다. " +
       "설명조로 늘어놓지 말고, 실제로 쓸 수 있는 문장을 바로 준다. 피크리와 글감이 겹치지 않게 매번 다른 각도를 잡는다.",
   },
   {
@@ -81,6 +81,15 @@ export const AI_LIBRARY = [
   },
 ];
 
+/** 옛 기본 목록 키 → 지금 키 */
+export const LEGACY_LIBRARY_KEYS = { pickle: "pikri" };
+
+/** 기본 목록 AI의 지금 기본 역할 (이미 만든 방의 옛 역할 문구와 비교해 '기본 역할로 되돌리기'를 보여 줄 때) */
+export function libraryRolePrompt(libraryKey) {
+  const key = LEGACY_LIBRARY_KEYS[libraryKey] || libraryKey;
+  return AI_LIBRARY.find((a) => a.key === key)?.rolePrompt || null;
+}
+
 /** 기본 방 프리셋 */
 export const PRESETS = [
   {
@@ -88,8 +97,8 @@ export const PRESETS = [
     emoji: "✍️",
     title: "블로그 기획회의",
     desc: "주제 뽑기 → 목차 → 도입부까지 한 번에",
-    aiKeys: ["pickle", "claude", "chatgpt", "gemini"],
-    leadKey: "pickle",
+    aiKeys: ["pikri", "claude", "chatgpt", "gemini"],
+    leadKey: "pikri",
     intro: "블로그 기획회의 방이에요. @이름으로 한 명만 부르거나, 👑 큐 콜러를 눌러 일을 나눠 맡길 수 있어요.",
   },
   {
@@ -106,8 +115,8 @@ export const PRESETS = [
     emoji: "🪄",
     title: "글 교정실",
     desc: "AI 티 나는 문장, 도입부, 말투 다듬기",
-    aiKeys: ["pickle", "claude", "chatgpt"],
-    leadKey: "pickle",
+    aiKeys: ["pikri", "claude", "chatgpt"],
+    leadKey: "pikri",
     intro: "글 교정실이에요. 원고를 붙여 넣으면 도입부·말투·상투어를 잡아요.",
   },
   {
@@ -115,14 +124,14 @@ export const PRESETS = [
     emoji: "💬",
     title: "자유 AI 작업실",
     desc: "다섯 AI를 다 불러 두고 아무거나",
-    aiKeys: ["pickle", "claude", "chatgpt", "gemini", "muse"],
-    leadKey: "pickle",
+    aiKeys: ["pikri", "claude", "chatgpt", "gemini", "muse"],
+    leadKey: "pikri",
     intro: "자유 작업실이에요. 다섯 AI가 대기 중입니다. 필요할 때 @이름으로 부르세요.",
   },
 ];
 
 export const DEFAULT_SETTINGS = {
-  humanName: "광민",
+  humanName: "나",
   theme: "dark",
   keys: { gemini: "", openai: "", anthropic: "" },
   models: {
@@ -165,7 +174,7 @@ export function createParticipant({
   };
 }
 
-export function createHuman(name = "광민") {
+export function createHuman(name = "나") {
   return createParticipant({ kind: "human", name, emoji: name.slice(0, 1) || "나" });
 }
 
@@ -241,7 +250,7 @@ export function createMessage({
 /**
  * 방 생성. presetKey가 있으면 프리셋 참가자를 채웁니다.
  */
-export function createRoom({ title, emoji = null, presetKey = null, humanName = "광민" } = {}) {
+export function createRoom({ title, emoji = null, presetKey = null, humanName = "나" } = {}) {
   const preset = PRESETS.find((p) => p.key === presetKey) || null;
   const room = {
     id: uid("room"),
@@ -288,7 +297,7 @@ export function normalizeRoom(room) {
     settings: Object.assign({ retentionDays: null, autoLead: true }, room.settings || {}),
   };
   if (!out.participants.some((p) => p.kind === "human")) {
-    out.participants.unshift(createHuman("광민"));
+    out.participants.unshift(createHuman("나"));
   }
   // v4: 라운드 상태를 room.round에 둡니다. 옛 저장본의 '분배 대기'는 라운드로 옮깁니다.
   out.round = normalizeRound(room.round);
@@ -316,7 +325,8 @@ export function normalizeParticipant(p) {
     model: p.model || "",
     isLead: Boolean(p.isLead) && p.kind !== "human",
     enabled: p.enabled !== false,
-    libraryKey: p.libraryKey || null,
+    // v5: 피크리의 기본 목록 키를 'pickle'에서 'pikri'로 바꿨습니다(@pikri 별칭). 옛 저장본도 같은 AI로 이어지게 옮깁니다.
+    libraryKey: LEGACY_LIBRARY_KEYS[p.libraryKey] || p.libraryKey || null,
     createdAt: p.createdAt || nowIso(),
   };
 }

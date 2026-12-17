@@ -15,11 +15,12 @@ import {
   createMessage,
   createRoom,
   leadAi,
+  libraryRolePrompt,
   normalizeRoom,
   participantFromLibrary,
 } from "../src/core/models.js";
 import { parseMentions, reservedNameReason, stripMentions } from "../src/core/mentions.js";
-import { buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
+import { WORKSPACE_RULES, buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
 import { roomToMarkdown, roomToPlainText } from "../src/core/export.js";
 import {
   KEYS_KEY,
@@ -95,7 +96,7 @@ export async function runSelftest() {
 
   test("프리셋 방: 참가자 수와 큐 콜러", () => {
     for (const preset of PRESETS) {
-      const room = createRoom({ presetKey: preset.key, humanName: "광민" });
+      const room = createRoom({ presetKey: preset.key, humanName: "나" });
       assert.equal(room.participants.length, preset.aiKeys.length + 1, preset.key);
       const lead = leadAi(room);
       assert.ok(lead, `${preset.key}: 큐 콜러가 있어야 합니다`);
@@ -131,7 +132,7 @@ export async function runSelftest() {
 
   /* ── 2. @멘션 ─────────────────────────────────── */
   describe("2. @멘션 호출");
-  const room = createRoom({ presetKey: "free", humanName: "광민" });
+  const room = createRoom({ presetKey: "free", humanName: "나" });
   const namesOf = (text) =>
     parseMentions(text, room.participants).ids.map((id) => room.participants.find((p) => p.id === id).name);
 
@@ -152,7 +153,7 @@ export async function runSelftest() {
     assert.deepEqual(namesOf("@클로드2"), [], "@클로드2는 다른 이름");
   });
   test("사람 이름은 AI로 잡지 않는다", () => {
-    assert.deepEqual(namesOf("@광민 이건 내가 할게"), []);
+    assert.deepEqual(namesOf("@나 이건 내가 할게"), []);
   });
   test("호출문 제거", () => {
     assert.equal(stripMentions("@클로드 이번 주 주제 뽑아 줘", room.participants), "이번 주 주제 뽑아 줘");
@@ -174,7 +175,7 @@ export async function runSelftest() {
   test("대화 기록은 글자 수 안에서 최근 것부터", () => {
     const r = createRoom({ presetKey: "blog" });
     for (let i = 0; i < 40; i += 1) {
-      r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: `메시지 ${i} `.repeat(20) }));
+      r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "나", text: `메시지 ${i} `.repeat(20) }));
     }
     const t = buildTranscript(r, { maxChars: 2000 });
     assert.ok(t.length < 2600, `너무 깁니다: ${t.length}`);
@@ -183,7 +184,7 @@ export async function runSelftest() {
   });
 
   test("답변 모드에는 큐 콜러의 분배가 붙는다", () => {
-    const user = buildUserPrompt({ mode: "answer", request: "글 써 줘", transcript: "[광민] 안녕", planText: "클로드: 목차" });
+    const user = buildUserPrompt({ mode: "answer", request: "글 써 줘", transcript: "[나] 안녕", planText: "클로드: 목차" });
     assert.match(user, /\[큐 콜러의 분배\]/);
     assert.match(user, /클로드: 목차/);
   });
@@ -227,8 +228,8 @@ export async function runSelftest() {
     assert.equal(own.model, claude.model, "참가자에 모델을 박아 두었으면 그걸 쓴다");
   });
   test("복붙 브리지 제공자는 항상 브리지", () => {
-    const pickle = room.participants.find((p) => p.name === "피크리");
-    const route = resolveRoute(pickle, { keys: { gemini: "k" }, models: {} });
+    const pikri = room.participants.find((p) => p.name === "피크리");
+    const route = resolveRoute(pikri, { keys: { gemini: "k" }, models: {} });
     assert.equal(route.mode, "bridge");
   });
   test("데모 제공자는 데모", () => {
@@ -242,7 +243,7 @@ export async function runSelftest() {
   test("마크다운에 참가자·대화·배지가 들어간다", () => {
     const r = createRoom({ presetKey: "blog" });
     r.messages.push(
-      createMessage({ roomId: r.id, kind: "text", authorId: r.participants[0].id, authorName: "광민", text: "@클로드 목차 잡아 줘" })
+      createMessage({ roomId: r.id, kind: "text", authorId: r.participants[0].id, authorName: "나", text: "@클로드 목차 잡아 줘" })
     );
     r.messages.push(
       createMessage({
@@ -265,8 +266,8 @@ export async function runSelftest() {
 
   test("평문 내보내기", () => {
     const r = createRoom({ presetKey: "youtube" });
-    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "대본 써 줘" }));
-    assert.match(roomToPlainText(r), /광민: 대본 써 줘/);
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "나", text: "대본 써 줘" }));
+    assert.match(roomToPlainText(r), /나: 대본 써 줘/);
   });
 
   /* ── 6. 마크다운 렌더 ─────────────────────────── */
@@ -296,7 +297,7 @@ export async function runSelftest() {
   test("빈 상태", () => {
     const s = emptyState();
     assert.equal(s.rooms.length, 0);
-    assert.equal(s.settings.humanName, "광민");
+    assert.equal(s.settings.humanName, "나");
     assert.ok(s.settings.models.gemini);
   });
   test("망가진 JSON은 빈 상태로", () => {
@@ -461,10 +462,10 @@ export async function runSelftest() {
 
   await test("키 없는 AI는 BridgeNeeded와 콜 카드를 준다", async () => {
     const r = createRoom({ presetKey: "blog" });
-    const pickle = r.participants.find((x) => x.name === "피크리");
+    const pikri = r.participants.find((x) => x.name === "피크리");
     let err = null;
     try {
-      await callAI({ room: r, participant: pickle, settings: { keys: {}, models: {} }, request: "목차 잡아 줘" });
+      await callAI({ room: r, participant: pikri, settings: { keys: {}, models: {} }, request: "목차 잡아 줘" });
     } catch (e) {
       err = e;
     }
@@ -502,7 +503,9 @@ export async function runSelftest() {
 
   await test("기본 AI 역할에 실명·직업·사업체명이 없다", () => {
     const all = AI_LIBRARY.map((a) => a.rolePrompt).join("\n");
-    for (const word of ["김광민", "조명감독", "프레임"]) assert.ok(!all.includes(word), `${word}가 남아 있음`);
+    for (const word of ["조명감독", "프레임"]) assert.ok(!all.includes(word), `${word}가 남아 있음`);
+    // 실명 대신 '작업실 주인'으로 부른다: 기본 역할·공통 규칙에 'OO 님'처럼 사람을 가리키는 호칭이 없어야 한다.
+    assert.ok(!/[가-힣]{2,3} 님/.test(all + WORKSPACE_RULES), "기본 역할·규칙에 사람 이름 호칭이 남아 있음");
   });
 
   await test("저장·내보내기 사본은 기본으로 키와 카드 글을 뺀다", () => {
@@ -629,7 +632,7 @@ export async function runSelftest() {
 
   await test("다시 만든 카드는 처음 카드와 같다", async () => {
     const r = createRoom({ presetKey: "blog" });
-    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "주제 뽑아 줘" }));
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "나", text: "주제 뽑아 줘" }));
     const lead = leadAi(r);
     const runner = createRunner({
       room: r,
@@ -755,7 +758,7 @@ export async function runSelftest() {
   });
   await test("요청·분배가 대화 기록에 두 번 들어가지 않는다", async () => {
     const r = createRoom({ presetKey: "blog" });
-    const userMsg = createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "@클로드 유일한요청문구" });
+    const userMsg = createMessage({ roomId: r.id, kind: "text", authorName: "나", text: "@클로드 유일한요청문구" });
     r.messages.push(userMsg);
     const claudeP = r.participants.find((p) => p.name === "클로드");
     const runner = createRunner({ room: r, settings: { keys: {}, models: {} }, signal: null, onAdd: (m) => r.messages.push(m), onUpdate: () => {} });
@@ -765,7 +768,7 @@ export async function runSelftest() {
   });
   await test("대화 기록은 참고 자료로 감싸고, 너무 긴 한 메시지는 자른다", () => {
     const r = createRoom({ presetKey: "blog" });
-    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "광민", text: "가".repeat(9000) }));
+    r.messages.push(createMessage({ roomId: r.id, kind: "text", authorName: "나", text: "가".repeat(9000) }));
     const t = buildTranscript(r, { maxChars: 7000 });
     assert.ok(t.length < 7200, `잘려야 합니다: ${t.length}`);
     assert.match(t, /뒷부분 생략/);
@@ -1120,6 +1123,41 @@ export async function runSelftest() {
     assert.equal(body.tools, undefined);
     assert.equal(text, "답");
     assert.equal(normalizeState({ settings: {} }).settings.geminiSearch, false);
+  });
+
+
+  /* ── 16. 이름·개인정보 ─────────────────────────── */
+  describe("16. 피크리 이름과 옛 저장본");
+
+  await test("옛 저장본의 libraryKey 'pickle'은 'pikri'로 옮겨지고 @pikri로 부를 수 있다", () => {
+    const old = {
+      title: "옛 방",
+      participants: [
+        { id: "p_me", kind: "human", name: "나" },
+        { id: "ai_old", kind: "ai", name: "피크리", libraryKey: "pickle", isLead: true, rolePrompt: "옛 역할" },
+      ],
+      messages: [],
+    };
+    const r = normalizeRoom(old);
+    const p = r.participants.find((x) => x.id === "ai_old");
+    assert.equal(p.libraryKey, "pikri");
+    assert.equal(p.rolePrompt, "옛 역할", "옛 역할 문구는 자동으로 덮지 않음");
+    assert.deepEqual(parseMentions("@pikri 정리해 줘", r.participants).ids, ["ai_old"]);
+    assert.equal(PRESETS.find((x) => x.key === "blog").leadKey, "pikri");
+    assert.equal(participantFromLibrary("pikri").name, "피크리");
+  });
+
+  await test("기본 역할로 되돌리기: 옛 키로도 지금 기본 역할을 찾는다", () => {
+    const now = AI_LIBRARY.find((a) => a.key === "pikri").rolePrompt;
+    assert.equal(libraryRolePrompt("pickle"), now);
+    assert.equal(libraryRolePrompt("gemini"), AI_LIBRARY.find((a) => a.key === "gemini").rolePrompt);
+    assert.equal(libraryRolePrompt(null), null);
+    assert.equal(libraryRolePrompt("없는키"), null);
+  });
+
+  await test("처음 쓰는 사람의 기본 이름은 '나'", () => {
+    assert.equal(emptyState().settings.humanName, "나");
+    assert.equal(createRoom({ presetKey: "blog" }).participants[0].name, "나");
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
