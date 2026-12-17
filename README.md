@@ -95,7 +95,7 @@ AI는 각자 자기 역할로 답하고, **👑 큐 콜러**(팀장 AI)가 누�
 | `src/core/export.js` | 마크다운·평문 내보내기 |
 | `src/providers/*.js` | AI별 어댑터 (gemini · openai · anthropic · demo) |
 | `src/ui/app.js` | 화면·이벤트·모달 |
-| `src/ui/markdown.js` | AI 답변 마크다운 렌더 (HTML 이스케이프 포함) |
+| `src/ui/markdown.js` | AI 답변 마크다운 렌더 (HTML 이스케이프 포함, 표·링크) |
 | `tests/` | `index.html`(브라우저 점검) · `selftest.js`(공용) · `preview.html`(폰·태블릿 미리보기) |
 | `docs/ARCHITECTURE.md` | 구조·데이터 모델·확장 설계 |
 | `docs/ROADMAP.md` | 2차 정식 서비스 로드맵 |

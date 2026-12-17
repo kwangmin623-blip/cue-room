@@ -1439,6 +1439,51 @@ export async function runSelftest() {
     assert.deepEqual(st.rooms.map((x) => x.settings.answerLength), ["normal", "normal", "short"]);
   });
 
+
+  /* ── 21. 마크다운 표·링크 ─────────────────────── */
+  describe("21. 답의 마크다운 표와 링크");
+
+  await test("표를 그린다: 정렬, 칸 안의 \\|·코드, 모자란 칸, 앞뒤 문단", () => {
+    const html = mdToHtml("비교\n| 이름 | 값 |\n|:--|--:|\n| a \\| b | `x|y` |\n| c |\n끝");
+    assert.match(html, /<p>비교<\/p><div class="md-table"><table>/);
+    assert.match(html, /<th style="text-align:left">이름<\/th><th style="text-align:right">값<\/th>/);
+    assert.match(html, /<td style="text-align:left">a \| b<\/td><td style="text-align:right"><code>x\|y<\/code><\/td>/);
+    assert.match(html, /<tr><td style="text-align:left">c<\/td><td style="text-align:right"><\/td><\/tr>/, "모자란 칸은 빈칸");
+    assert.match(html, /<\/table><\/div><p>끝<\/p>/);
+    assert.match(mdToHtml("a | b\n--- | ---\n1 | 2"), /<th>a<\/th><th>b<\/th>/, "바깥 | 없는 표");
+  });
+
+  await test("표가 아닌 것은 표로 만들지 않는다", () => {
+    assert.ok(!mdToHtml("A | B 비교\n---\n본문").includes("<table>"), "칸 수가 다르면 가로줄");
+    assert.ok(!mdToHtml("| 혼자 있는 줄 |").includes("<table>"));
+    assert.match(mdToHtml("- 목록\n---\n본문"), /<hr>/);
+  });
+
+  await test("표 안의 HTML도 글자로 보인다", () => {
+    const html = mdToHtml("| a |\n|---|\n| <img src=x onerror=alert(1)> |");
+    assert.ok(!html.includes("<img"), html);
+    assert.match(html, /&lt;img/);
+  });
+
+  await test("링크: [글](주소)와 맨 주소를 새 탭 링크로, 문장부호는 밖으로", () => {
+    const html = mdToHtml("[출처](https://a.com/x?a=1&b=2) 와 https://b.com/path). 그리고 https://ko.wikipedia.org/wiki/A_(B).");
+    assert.match(html, /<a href="https:\/\/a\.com\/x\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer nofollow">출처<\/a>/);
+    assert.match(html, /<a href="https:\/\/b\.com\/path"[^>]*>https:\/\/b\.com\/path<\/a>\)\./);
+    assert.match(html, /href="https:\/\/ko\.wikipedia\.org\/wiki\/A_\(B\)"[^>]*>[^<]+<\/a>\.<\/p>/, "주소 안 괄호는 유지");
+    assert.match(mdToHtml("[메일](mailto:a@b.c)"), /href="mailto:a@b\.c"/);
+  });
+
+  await test("위험한 링크는 만들지 않고, 주소가 속성 밖으로 새지 않는다", () => {
+    for (const bad of ["[눌러](javascript:alert(1))", "[x](data:text/html,<b>)", "[x](vbscript:msgbox)"]) {
+      assert.ok(!/<a /.test(mdToHtml(bad)), bad);
+    }
+    const html = mdToHtml('주소 <https://x.com"onmouseover=alert(1)> [a](https://y.com"x)');
+    assert.ok(!/"\s*onmouseover/.test(html), html);
+    for (const m of html.matchAll(/href="([^"]*)"/g)) assert.ok(/^https:\/\/[^"<>]+$/.test(m[1]), m[1]);
+    assert.match(mdToHtml("`https://code.com` 안은 링크 아님"), /<code>https:\/\/code\.com<\/code>/);
+    assert.match(mdToHtml("**[굵은 링크](https://z.com)**"), /<strong><a href="https:\/\/z\.com"/);
+  });
+
   const passed = results.filter((r) => r.type === "pass").length;
   const failures = results.filter((r) => r.type === "fail");
   return { results, passed, failed: failures.length, failures };
