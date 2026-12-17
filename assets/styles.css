@@ -373,6 +373,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .round-step[data-state="running"] { color: var(--accent); }
 .round-step[data-state="skipped"], .round-step[data-state="gone"] { opacity: 0.6; text-decoration: line-through; }
 .round-note { color: var(--muted); margin: 0; }
+.round-notice { color: var(--accent); }
 .round-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .msg-error { color: var(--danger); font-size: 13px; }
 .msg-note {

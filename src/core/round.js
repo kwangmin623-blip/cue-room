@@ -11,7 +11,8 @@
  *   id, request, leadId,
  *   excludeIds,          // 요청 메시지처럼 [요청]으로 따로 들어가 대화 기록에서 뺄 메시지
  *   status,              // 'active' | 'done' | 'cancelled'
- *   assignees,           // 답할 AI id (순서대로). 분배를 받기 전에는 null
+ *   assignees,           // 답할 AI id (분배문 순서). 분배를 받기 전에는 null
+ *   notices,             // 분배를 읽으며 알릴 말(읽지 못함·방에 없는 이름·꺼진 AI)
  *   planless,            // '분배 없이 진행'을 골랐으면 true
  *   skipped,             // 사용자가 '이 답 없이' 넘긴 AI id
  *   startedAt, updatedAt,
@@ -19,6 +20,7 @@
  */
 
 import { uid, nowIso } from "./id.js";
+import { parsePlan, planNotices } from "./plan.js";
 
 // models.js가 이 파일을 불러 저장본을 보정하므로, 여기서는 models.js를 불러오지 않습니다(순환 방지).
 const findParticipant = (room, id) => room.participants.find((p) => p.id === id) || null;
@@ -35,6 +37,7 @@ export function createRound({ request = "", leadId, excludeIds = [] } = {}) {
     excludeIds: [...excludeIds],
     status: "active",
     assignees: null,
+    notices: [],
     planless: false,
     skipped: [],
     startedAt: now,
@@ -54,6 +57,7 @@ export function normalizeRound(raw) {
     excludeIds: strings(raw.excludeIds),
     status: ROUND_STATUSES.includes(raw.status) ? raw.status : "active",
     assignees: Array.isArray(raw.assignees) ? strings(raw.assignees) : null,
+    notices: strings(raw.notices),
     planless: raw.planless === true,
     skipped: strings(raw.skipped),
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : nowIso(),
@@ -92,6 +96,9 @@ export function defaultAssignees(room, round) {
 
 /**
  * 분배가 도착했으면 답할 AI를 정해 둡니다. 바뀌었으면 true.
+ *  - 분배문에서 맡긴 AI만, 분배문 순서대로 부릅니다(plan.js).
+ *  - 읽지 못하면 방의 AI 모두(방 순서)에게 맡기고 round.notices로 알립니다. 꺼진 AI·방에 없는 이름도 알립니다.
+ *  - '분배 없이 진행'이면 방의 AI 모두.
  * (한 번 정한 뒤에는 바꾸지 않습니다. 새로고침·다른 탭에서도 같은 사람에게 맡기게.)
  */
 export function settleRound(room, round) {
@@ -99,7 +106,14 @@ export function settleRound(room, round) {
   const plan = roundPlan(room, round);
   const planReady = plan && plan.status === "sent" && plan.text;
   if (!planReady && !round.planless) return false;
-  round.assignees = defaultAssignees(room, round);
+  if (round.planless) {
+    round.assignees = defaultAssignees(room, round);
+    round.notices = [];
+  } else {
+    const parsed = parsePlan(plan.text, room.participants, { leadId: round.leadId });
+    round.assignees = parsed.ok ? parsed.assignees : defaultAssignees(room, round);
+    round.notices = planNotices(parsed, { fallback: !parsed.ok });
+  }
   touchRound(round);
   return true;
 }
@@ -213,9 +227,10 @@ export function roundProgress(room, round) {
  * @param {{runOne: Function}} opts.runner  engine.createRunner()의 실행기
  * @param {() => boolean} [opts.stopped]    ■ 멈추기를 눌렀는지
  * @param {() => void} [opts.onChange]      라운드 상태를 바꿨을 때(저장용)
+ * @param {(notes: string[]) => void} [opts.onNotice]  분배를 읽으며 알릴 말이 생겼을 때
  * @returns {Promise<object>} 마지막으로 본 nextRoundAction() 결과 (wait면 기다리는 메시지 포함)
  */
-export async function driveRound({ room, runner, stopped = () => false, onChange = () => {} }) {
+export async function driveRound({ room, runner, stopped = () => false, onChange = () => {}, onNotice = () => {} }) {
   let last = { type: "none" };
   for (let guard = 0; guard < 64; guard += 1) {
     if (stopped()) break;
@@ -229,6 +244,7 @@ export async function driveRound({ room, runner, stopped = () => false, onChange
     if (act.type === "settle") {
       settleRound(room, round);
       onChange();
+      if (round.notices.length) onNotice(round.notices);
       continue;
     }
     if (act.type === "plan") {

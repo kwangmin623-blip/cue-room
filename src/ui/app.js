@@ -705,6 +705,7 @@ function renderRoundBar() {
       h("span", { class: "muted", text: req ? ` · ${req}` : "" })
     ),
     h("div", { class: "round-steps" }, ...steps),
+    ...(round.notices || []).map((t) => h("p", { class: "round-note round-notice", text: `⚠ ${t}` })),
     note ? h("p", { class: "round-note", text: note }) : null,
     buttons.length ? h("div", { class: "row round-actions" }, ...buttons) : null
   );
@@ -1100,7 +1101,14 @@ async function runLeadRound(request, excludeIds = []) {
 
 /** 라운드를 할 수 있는 데까지 진행하고, 콜 카드를 기다리면 그 카드를 엽니다. */
 async function driveRound(runner, r) {
-  const last = await driveRoundSteps({ room: r, runner, stopped: aborted, onChange: () => touchRoom(r) });
+  const last = await driveRoundSteps({
+    room: r,
+    runner,
+    stopped: aborted,
+    onChange: () => touchRoom(r),
+    // 분배를 읽지 못했거나 방에 없는 이름·꺼진 AI가 있으면 알립니다(막대에도 남음).
+    onNotice: (notes) => toast(`👑 ${notes.join(" ")}`, 7000),
+  });
   if (last.type === "wait" && !aborted()) maybeOpenBridge(last.messages);
   renderRoundBar();
 }

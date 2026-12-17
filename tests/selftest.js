@@ -35,6 +35,8 @@ import {
   serializeState,
 } from "../src/core/repository.js";
 import { resolveRoute, callAI, cardForMessage, createRunner } from "../src/core/engine.js";
+import { parsePlan } from "../src/core/plan.js";
+import * as demo from "../src/providers/demo.js";
 import {
   createRound,
   driveRound,
@@ -189,7 +191,7 @@ export async function runSelftest() {
   test("분배·정리 모드는 각자의 출력 형식을 요구한다", () => {
     const plan = buildUserPrompt({ mode: "plan", request: "글 써 줘", targets: ["클로드", "챗GPT"] });
     assert.match(plan, /\[일 분배 지시\]/);
-    assert.match(plan, /답할 순서/);
+    assert.match(plan, /맡길 일:\n1\. 이름:/); // 앱이 읽는 분배 형식
     const summary = buildUserPrompt({ mode: "summary", request: "정리해 줘" });
     assert.match(summary, /## 결론/);
     assert.match(summary, /## 다음 할 일/);
@@ -977,6 +979,78 @@ export async function runSelftest() {
     assert.equal(last.messages[0].status, "bridge");
     assert.equal(last.messages[0].roundId, r.round.id);
     assert.match(cardForMessage(r, last.messages[0], leadAi(r)), /일을 나눌 차례/);
+  });
+
+
+  /* ── 14. 분배 대상·순서 ─────────────────────────── */
+  describe("14. 👑 분배문에서 맡긴 AI만, 정한 순서대로");
+
+  await test("분배 형식을 읽어 맡긴 AI만 그 순서대로 부른다", async () => {
+    const r = createRoom({ presetKey: "blog" }); // 피크리 👑, 클로드·챗GPT·제미나이
+    startRound(r);
+    const plan = "맡길 일:\n1. 챗GPT: 도입부 초안\n2. 클로드: 목차 점검\n내 정리: 둘을 묶기";
+    const run = fakeRunner(r);
+    const orig = run.runOne;
+    run.runOne = async (p, opts) => {
+      const m = await orig(p, opts);
+      if (opts.mode === "plan") m.text = plan;
+      return m;
+    };
+    await driveRound({ room: r, runner: run });
+    assert.deepEqual(run.calls, ["피크리:plan", "챗GPT:answer", "클로드:answer", "피크리:summary"], "제미나이는 부르지 않음");
+    assert.deepEqual(r.round.notices, []);
+  });
+
+  await test("한 명에게만 맡기면 그 한 명만 부른다", () => {
+    const r = createRoom({ presetKey: "blog" });
+    const got = parsePlan("맡길 일:\n1. 클로드: 혼자 목차\n내 정리: 확인", r.participants, { leadId: leadAi(r).id });
+    assert.deepEqual(got.assignees.map((id) => r.participants.find((p) => p.id === id).name), ["클로드"]);
+  });
+
+  await test("옛 형식(① 맡길 일 … ③ 답할 순서)도 순서를 따른다", () => {
+    const r = createRoom({ presetKey: "blog" });
+    const text = "① 각 AI에게 맡길 일\n- **클로드**: 목차\n- 제미나이: 수치 확인\n② 내가 직접 할 정리 — 묶기\n③ 답할 순서 — 제미나이 → 클로드";
+    const got = parsePlan(text, r.participants, { leadId: leadAi(r).id });
+    assert.deepEqual(got.assignees.map((id) => r.participants.find((p) => p.id === id).name), ["제미나이", "클로드"]);
+  });
+
+  await test("꺼진 AI·방에 없는 이름은 건너뛰고 알린다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    r.participants.find((p) => p.name === "제미나이").enabled = false;
+    startRound(r);
+    const run = fakeRunner(r);
+    const orig = run.runOne;
+    run.runOne = async (p, opts) => {
+      const m = await orig(p, opts);
+      if (opts.mode === "plan") m.text = "맡길 일:\n1. 제미나이: 확인\n2. 말랑이: 카드뉴스\n3. 클로드: 목차\n내 정리: x";
+      return m;
+    };
+    let noticed = [];
+    await driveRound({ room: r, runner: run, onNotice: (n) => (noticed = n) });
+    assert.deepEqual(run.calls, ["피크리:plan", "클로드:answer", "피크리:summary"]);
+    assert.match(noticed.join(" "), /방에 없는 이름은 건너뜁니다: 말랑이/);
+    assert.match(noticed.join(" "), /꺼져 있어 건너뜁니다: 제미나이/);
+  });
+
+  await test("분배문을 읽지 못하면 방의 AI 모두를 부르고 그 사실을 알린다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    const run = fakeRunner(r); // 가짜 분배문: "피크리 plan 답" — 맡길 일 형식 아님
+    let noticed = [];
+    await driveRound({ room: r, runner: run, onNotice: (n) => (noticed = n) });
+    assert.deepEqual(run.calls, ["피크리:plan", "클로드:answer", "챗GPT:answer", "제미나이:answer", "피크리:summary"]);
+    assert.match(noticed.join(" "), /읽지 못해/);
+    assert.match(r.round.notices.join(" "), /읽지 못해/, "막대에 남도록 저장");
+  });
+
+  await test("분배 지시 프롬프트에 앱이 읽는 형식이 들어가고, 데모 분배도 그 형식을 따른다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const user = buildUserPrompt({ mode: "plan", request: "주제", transcript: "", targets: ["클로드", "챗GPT"] });
+    assert.match(user, /맡길 일:\n1\. 이름: 맡길 일 한 줄/);
+    const text = await demo.complete({ prompt: user, participant: leadAi(r) });
+    const got = parsePlan(text, r.participants, { leadId: leadAi(r).id });
+    assert.ok(got.ok, "데모 분배도 읽힘");
+    assert.deepEqual(got.assignees.map((id) => r.participants.find((p) => p.id === id).name), ["클로드", "챗GPT"]);
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
