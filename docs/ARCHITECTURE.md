@@ -81,7 +81,7 @@ index.html · assets/styles.css
 | `emoji` | string | 아바타 |
 | `rolePrompt` | string | 이 AI의 역할 지시문 |
 | `provider` | `bridge` \| `gemini` \| `openai` \| `anthropic` \| `demo` | 연결 방식 |
-| `model` | string | 비우면 설정의 기본 모델 |
+| `model` | string | 비우면 설정의 기본 모델. 넣으면 이 참가자는 이 모델이 우선(v6부터 기본 목록 AI는 비워 둠) |
 | `isLead` | boolean | 👑 큐 콜러 (방에 한 명) |
 | `enabled` | boolean | 꺼 두면 @로 불러도 답하지 않음 |
 | `libraryKey` | string \| null | 기본 목록(`pikri`·`muse`·`claude`·`chatgpt`·`gemini`)에서 왔는지 |

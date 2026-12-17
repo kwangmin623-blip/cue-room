@@ -228,8 +228,10 @@ export async function runSelftest() {
     );
     assert.equal(route.mode, "api");
     assert.equal(route.model, "claude-x");
-    const own = resolveRoute(claude, { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } });
-    assert.equal(own.model, claude.model, "참가자에 모델을 박아 두었으면 그걸 쓴다");
+    assert.equal(route.modelSource, "settings");
+    const own = resolveRoute({ ...claude, model: "claude-own" }, { keys: { anthropic: "sk-ant-test" }, models: { anthropic: "claude-x" } });
+    assert.equal(own.model, "claude-own", "참가자에 모델을 넣었으면 그걸 쓴다");
+    assert.equal(own.modelSource, "participant");
   });
   test("복붙 브리지 제공자는 항상 브리지", () => {
     const pikri = room.participants.find((p) => p.name === "피크리");
@@ -1354,6 +1356,44 @@ export async function runSelftest() {
     assert.match(repo.unreadable.reason, /더 새 큐룸/);
     assert.match(store.getItem(BROKEN_KEY), /"schemaVersion\\":99/);
     assert.equal(repo.lastLoadOk, false, "다른 탭 합치기에서는 이 결과를 쓰지 않음");
+  });
+
+
+  /* ── 19. 설정의 기본 모델 ─────────────────────── */
+  describe("19. 설정에서 바꾼 기본 모델을 따른다");
+
+  await test("새로 부른 기본 AI는 모델을 비워 두고 설정의 기본 모델을 따른다", () => {
+    const r = createRoom({ presetKey: "free" });
+    const claude = r.participants.find((p) => p.name === "클로드");
+    assert.equal(claude.model, "");
+    const route = resolveRoute(claude, { keys: { anthropic: "k" }, models: { anthropic: "새-모델" } });
+    assert.equal(route.model, "새-모델");
+    assert.equal(route.modelSource, "settings");
+  });
+
+  await test("옛 저장본에서 옛 기본 모델을 박아 둔 참가자는 비우고, 직접 고른 모델은 남긴다", () => {
+    const old = {
+      schemaVersion: 5,
+      rooms: [
+        {
+          title: "옛 방",
+          participants: [
+            { kind: "human", name: "나" },
+            { kind: "ai", name: "클로드", libraryKey: "claude", provider: "anthropic", model: "claude-sonnet-4-5" },
+            { kind: "ai", name: "챗GPT", libraryKey: "chatgpt", provider: "openai", model: "gpt-4.1" },
+            { kind: "ai", name: "직접AI", provider: "openai", model: "gpt-4o-mini" },
+          ],
+          messages: [],
+        },
+      ],
+    };
+    const r = normalizeState(old).rooms[0];
+    const by = (n) => r.participants.find((p) => p.name === n).model;
+    assert.equal(by("클로드"), "", "옛 기본값 → 설정을 따름");
+    assert.equal(by("챗GPT"), "gpt-4.1", "직접 고른 모델은 그대로(참가자 우선)");
+    assert.equal(by("직접AI"), "gpt-4o-mini", "기본 목록이 아닌 AI는 건드리지 않음");
+    const now = normalizeState({ ...old, schemaVersion: 6 }).rooms[0];
+    assert.equal(now.participants.find((p) => p.name === "클로드").model, "claude-sonnet-4-5", "v6 저장본에서 일부러 넣은 값은 남김");
   });
 
   const passed = results.filter((r) => r.type === "pass").length;

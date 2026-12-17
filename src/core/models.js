@@ -9,7 +9,7 @@
 import { uid, nowIso } from "./id.js";
 import { migrateLegacyRound, normalizeRound } from "./round.js";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 export const MAX_PARTICIPANTS = 12;
 export const MAX_CONTEXT_CHARS = 7000;
 
@@ -51,7 +51,7 @@ export const AI_LIBRARY = [
     name: "클로드",
     emoji: "📐",
     provider: "anthropic",
-    model: "claude-sonnet-4-5",
+    model: "",
     blurb: "목차·구조·반론 점검",
     rolePrompt:
       "너는 이 방의 구조 담당 '클로드'다. 글의 목차와 흐름을 세우고, 빠진 구멍·논리 비약·반대 의견을 먼저 지적한다. " +
@@ -62,7 +62,7 @@ export const AI_LIBRARY = [
     name: "챗GPT",
     emoji: "🟢",
     provider: "openai",
-    model: "gpt-4o-mini",
+    model: "",
     blurb: "빠른 초안·선택지 만들기",
     rolePrompt:
       "너는 초안 담당 '챗GPT'다. 요청을 곧바로 쓸 수 있는 초안으로 만들고, 서로 다른 방향의 선택지를 2~3개 붙인다. " +
@@ -73,13 +73,19 @@ export const AI_LIBRARY = [
     name: "제미나이",
     emoji: "✨",
     provider: "gemini",
-    model: "gemini-2.5-flash",
+    model: "",
     blurb: "수치·논리·사실 점검",
     rolePrompt:
       "너는 점검 담당 '제미나이'다. 대화와 주어진 자료 안에서 수치·논리·사실 관계를 점검하고, 글에 들어갈 주장 중 확인이 필요한 것을 골라 짚는다. " +
       "검색 결과가 함께 오지 않았다면 최신 정보를 아는 것처럼 단정하지 않고 '확인 필요'로 적는다. 출처·날짜·링크를 지어내지 않는다.",
   },
 ];
+
+/**
+ * v5까지 기본 목록 AI는 모델 이름을 참가자에 박아 두어, 설정에서 기본 모델을 바꿔도 따라가지 않았습니다.
+ * v6부터 기본 목록 AI는 모델을 비워 설정의 기본 모델을 따릅니다. 옛 저장본에서 이 값 그대로인 참가자는 비웁니다.
+ */
+export const LEGACY_LIBRARY_MODELS = { claude: "claude-sonnet-4-5", chatgpt: "gpt-4o-mini", gemini: "gemini-2.5-flash" };
 
 /** 옛 기본 목록 키 → 지금 키 */
 export const LEGACY_LIBRARY_KEYS = { pickle: "pikri" };
@@ -297,7 +303,7 @@ const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string"
 const isoOr = (v, fallback) => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v : fallback);
 
 /** 저장본을 현재 스키마에 맞춰 보정합니다. */
-export function normalizeRoom(room, { warnings = null } = {}) {
+export function normalizeRoom(room, { warnings = null, fromVersion = SCHEMA_VERSION } = {}) {
   const src = isObj(room) ? room : {};
   const title = str(src.title).trim() || "이름 없는 방";
   const warn = (text) => warnings?.push(`'${title}': ${text}`);
@@ -317,7 +323,7 @@ export function normalizeRoom(room, { warnings = null } = {}) {
     presetKey: PRESETS.some((x) => x.key === src.presetKey) ? src.presetKey : null,
     createdAt: created,
     updatedAt: isoOr(src.updatedAt, created),
-    participants: fixParticipants(rawParts.filter(isObj).map((p) => normalizeParticipant(p, { warn })), warn),
+    participants: fixParticipants(rawParts.filter(isObj).map((p) => normalizeParticipant(p, { warn, fromVersion })), warn),
     messages: dedupeIds(rawMsgs.filter(isObj).map(normalizeMessage), "m", () => warn("겹치는 메시지 id를 새로 매겼습니다.")),
     settings: Object.assign({ retentionDays: null, autoLead: true }, isObj(src.settings) ? src.settings : {}),
   };
@@ -391,7 +397,7 @@ function fixParticipants(list, warn) {
   return out;
 }
 
-export function normalizeParticipant(p, { warn = null } = {}) {
+export function normalizeParticipant(p, { warn = null, fromVersion = SCHEMA_VERSION } = {}) {
   const src = isObj(p) ? p : {};
   const kind = src.kind === "human" ? "human" : "ai";
   const name = str(src.name).replace(/\s+/g, " ").trim().slice(0, 40) || "이름 없음";
@@ -401,6 +407,9 @@ export function normalizeParticipant(p, { warn = null } = {}) {
     provider = "bridge";
   }
   const key = str(src.libraryKey) || null;
+  let model = str(src.model).trim();
+  // v6: 기본 목록 AI가 옛 기본 모델을 박아 두었으면 비워 설정의 기본 모델을 따르게 합니다.
+  if (fromVersion < 6 && key && model && LEGACY_LIBRARY_MODELS[key] === model) model = "";
   return {
     id: str(src.id).trim() || uid(kind === "human" ? "p" : "ai"),
     kind,
@@ -408,7 +417,7 @@ export function normalizeParticipant(p, { warn = null } = {}) {
     emoji: str(src.emoji).trim() || (kind === "human" ? name.slice(0, 1) || "나" : "🤖"),
     rolePrompt: str(src.rolePrompt),
     provider,
-    model: str(src.model).trim(),
+    model,
     isLead: src.isLead === true && kind !== "human",
     enabled: src.enabled !== false,
     // v5: 피크리의 기본 목록 키를 'pickle'에서 'pikri'로 바꿨습니다(@pikri 별칭). 옛 저장본도 같은 AI로 이어지게 옮깁니다.

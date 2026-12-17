@@ -344,9 +344,19 @@ function renderCrew() {
     const route = resolveRoute(p, state.settings);
     const dot = route.mode === "api" ? "on" : "warn";
     const providerLabel = PROVIDERS[p.provider]?.label || "복붙 브리지";
-    const shortStatus = route.mode === "api" ? "자동 답변" : route.mode === "demo" ? "데모" : "콜 카드";
+    const own = route.modelSource === "participant";
+    const shortStatus =
+      route.mode === "api"
+        ? own
+          ? "지정 모델" // 참가자에게 넣은 모델이 우선(자세한 건 마우스를 올리면)
+          : "자동 답변"
+        : route.mode === "demo"
+        ? "데모"
+        : "콜 카드";
     const dotTitle =
-      route.mode === "api" ? `${providerLabel} · ${route.model || "기본 모델"}` : route.reason || providerLabel;
+      route.mode === "api"
+        ? `${providerLabel} · ${route.model}${own ? " — 이 참가자에게 넣은 모델이 설정의 기본 모델보다 우선합니다" : " — 설정의 기본 모델"}`
+        : route.reason || providerLabel;
     const roleLine = (p.rolePrompt || "").replace(/\s+/g, " ").slice(0, 46) || "역할 없음";
 
     list.append(
@@ -1640,21 +1650,26 @@ function openParticipantEditor(participantId) {
       h("option", { value: prov.id, selected: prov.id === p.provider, text: `${prov.emoji} ${prov.label}` })
     )
   );
-  const modelInput = h("input", { class: "input", value: p.model || "", placeholder: "기본 모델" });
-  const modelField = h(
-    "div",
-    { class: "field" },
-    h("label", { text: "모델" }),
-    modelInput,
-    h("span", { class: "help", text: "비워 두면 설정의 기본 모델을 씁니다." })
-  );
+  const modelInput = h("input", { class: "input", value: p.model || "" });
+  const modelHelp = h("span", { class: "help" });
+  const modelField = h("div", { class: "field" }, h("label", { text: "모델" }), modelInput, modelHelp);
+  const refreshModelHelp = () => {
+    const prov = providerSelect.value;
+    const base = state.settings.models?.[prov] || PROVIDERS[prov]?.defaultModel || "";
+    modelInput.placeholder = base ? `설정의 기본 모델 따름 (${base})` : "기본 모델";
+    modelHelp.textContent = modelInput.value.trim()
+      ? `이 참가자에게는 이 모델이 우선합니다. 설정에서 기본 모델을 바꿔도 따라가지 않으니, 따라가게 하려면 비워 두세요.`
+      : `비워 두면 설정의 기본 모델(${base || "제공자 기본값"})을 따릅니다. 설정에서 바꾸면 같이 바뀝니다.`;
+  };
 
   const status = h("p", { class: "notice" });
   const refreshStatus = () => {
     const test = { ...p, provider: providerSelect.value, model: modelInput.value.trim() };
     const route = resolveRoute(test, state.settings);
+    refreshModelHelp();
     if (route.mode === "api") {
-      status.textContent = `✅ ${PROVIDERS[route.providerId].label}로 바로 답합니다. (${route.model})`;
+      const src = route.modelSource === "participant" ? "참가자 지정" : "설정의 기본 모델";
+      status.textContent = `✅ ${PROVIDERS[route.providerId].label}로 바로 답합니다. (${route.model} · ${src})`;
     } else if (route.mode === "demo") {
       status.textContent = "🧪 데모: 실제 AI를 부르지 않고 흐름만 연습합니다.";
     } else {
@@ -1864,7 +1879,7 @@ function openSettings() {
             text: "지우기",
           })
         ),
-        h("div", { class: "field" }, h("label", { text: "모델" }), modelInput)
+        h("div", { class: "field" }, h("label", { text: "기본 모델" }), modelInput, pinnedModelNote(prov.id))
       )
     );
   }
@@ -2114,6 +2129,24 @@ function openSettings() {
         toast("백업을 불러왔습니다. 설정에서 가져오기 전으로 되돌릴 수 있습니다.", 5000);
       },
     });
+  });
+}
+
+/** 설정: 이 제공자에 모델을 따로 넣은 참가자가 있으면 '그 참가자는 참가자 모델이 우선'이라고 알려 줍니다. */
+function pinnedModelNote(providerId) {
+  const pinned = [];
+  for (const r of state.rooms) {
+    for (const p of r.participants) {
+      if (p.kind === "ai" && p.provider === providerId && (p.model || "").trim()) pinned.push(`${p.name}(${p.model.trim()})`);
+    }
+  }
+  if (!pinned.length) {
+    return h("span", { class: "help", text: "모든 참가자가 이 기본 모델을 따릅니다." });
+  }
+  const list = pinned.slice(0, 4).join(", ") + (pinned.length > 4 ? ` 외 ${pinned.length - 4}명` : "");
+  return h("span", {
+    class: "help",
+    text: `모델을 따로 넣은 참가자는 그 모델이 우선합니다: ${list}. 기본 모델을 따르게 하려면 참가자 편집에서 모델 칸을 비우세요.`,
   });
 }
 

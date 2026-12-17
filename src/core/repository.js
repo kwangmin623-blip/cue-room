@@ -126,7 +126,9 @@ export function normalizeState(raw, { warnings = null } = {}) {
   const rawRooms = Array.isArray(raw.rooms) ? raw.rooms : [];
   const bad = rawRooms.filter((r) => !isObj(r)).length;
   if (bad) warnings?.push(`읽을 수 없는 방 ${bad}개를 뺐습니다.`);
-  const rooms = rawRooms.filter(isObj).map((r) => normalizeRoom(r, { warnings }));
+  // 옛 버전 저장본만 옮기는 보정이 있어, 저장본의 버전을 넘깁니다(없으면 v1).
+  const fromVersion = Number.isInteger(raw.schemaVersion) ? raw.schemaVersion : 1;
+  const rooms = rawRooms.filter(isObj).map((r) => normalizeRoom(r, { warnings, fromVersion }));
   const seen = new Set();
   for (const r of rooms) {
     if (seen.has(r.id)) {
