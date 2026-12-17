@@ -7,8 +7,9 @@
  */
 
 import { uid, nowIso } from "./id.js";
+import { migrateLegacyRound, normalizeRound } from "./round.js";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 export const MAX_PARTICIPANTS = 12;
 export const MAX_CONTEXT_CHARS = 7000;
 
@@ -200,8 +201,9 @@ export function createMessage({
   planText = "",
   targets = [],
   canBridge = false,
-  roundStatus = null,
   contextExcludeIds = [],
+  roundId = null,
+  missing = [],
 } = {}) {
   return {
     id: uid("m"),
@@ -224,10 +226,12 @@ export function createMessage({
     targets,
     // 콜 카드로 답을 받을 수 있는 메시지인지. 카드 글은 저장하지 않고 열 때 다시 만듭니다.
     canBridge,
-    // 큐 콜러 일 분배 메시지만: 'waiting'(분배 대기·이어서 진행 가능) | 'done'
-    roundStatus,
     // 프롬프트의 대화 기록에서 뺀 메시지(요청·분배와 겹치는 것). 카드를 다시 만들 때 같게 쓰려고 남깁니다.
     contextExcludeIds,
+    // 👑 라운드에서 만든 메시지면 그 라운드 id (room.round.id)
+    roundId,
+    // 정리 메시지만: 사용자가 건너뛰었거나 빠져서 정리에 들어가지 못한 답의 이름
+    missing,
     createdAt: nowIso(),
   };
 }
@@ -247,6 +251,8 @@ export function createRoom({ title, emoji = null, presetKey = null, humanName = 
     participants: [],
     messages: [],
     settings: { retentionDays: null, autoLead: true },
+    // 진행 중(또는 마지막) 👑 큐 콜러 라운드. src/core/round.js 참고.
+    round: null,
   };
 
   room.participants.push(createHuman(humanName));
@@ -281,6 +287,18 @@ export function normalizeRoom(room) {
   };
   if (!out.participants.some((p) => p.kind === "human")) {
     out.participants.unshift(createHuman("광민"));
+  }
+  // v4: 라운드 상태를 room.round에 둡니다. 옛 저장본의 '분배 대기'는 라운드로 옮깁니다.
+  out.round = normalizeRound(room.round);
+  if (!out.round && Array.isArray(room.messages)) {
+    const legacy = room.messages.map((m, i) => ({ ...out.messages[i], roundStatus: m?.roundStatus }));
+    const round = migrateLegacyRound({ messages: legacy });
+    if (round) {
+      const planId = legacy.find((m) => m.roundId === round.id)?.id;
+      const plan = out.messages.find((m) => m.id === planId);
+      if (plan) plan.roundId = round.id;
+      out.round = round;
+    }
   }
   return out;
 }
@@ -323,8 +341,9 @@ export function normalizeMessage(m) {
     targets: Array.isArray(m.targets) ? m.targets : [],
     // v1 저장본: 카드 글이 있었거나 브리지 대기였으면 콜 카드로 받을 수 있는 메시지
     canBridge: typeof m.canBridge === "boolean" ? m.canBridge : Boolean(m.card) || m.status === "bridge",
-    roundStatus: ["waiting", "done"].includes(m.roundStatus) ? m.roundStatus : null,
     contextExcludeIds: Array.isArray(m.contextExcludeIds) ? m.contextExcludeIds.filter((x) => typeof x === "string") : [],
+    roundId: typeof m.roundId === "string" ? m.roundId : null,
+    missing: Array.isArray(m.missing) ? m.missing.filter((x) => typeof x === "string") : [],
     createdAt: m.createdAt || nowIso(),
   };
 }

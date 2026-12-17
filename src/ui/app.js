@@ -33,6 +33,18 @@ import {
   serializeState,
 } from "../core/repository.js";
 import { parseMentions, reservedNameReason, stripMentions } from "../core/mentions.js";
+import {
+  createRound,
+  driveRound as driveRoundSteps,
+  isActiveRound,
+  nextRoundAction,
+  roundPlan,
+  roundSteps,
+  roundSummary,
+  skipRoundPlan,
+  skipRoundStep,
+  touchRound,
+} from "../core/round.js";
 import { cardForMessage, createRunner, preparePrompts, resolveRoute } from "../core/engine.js";
 import { roomToMarkdown, providerSummary } from "../core/export.js";
 import { dateLabel, fullLabel, relativeLabel, timeLabel } from "../core/time.js";
@@ -224,6 +236,7 @@ function renderAll() {
   renderHeader();
   renderCrew();
   renderTranscript();
+  renderRoundBar();
   renderMentionBar();
   renderMe();
 }
@@ -383,6 +396,7 @@ function appendMessageEl(m, r) {
   const near = isNearBottom(box);
   inner.append(renderMessage(m, r));
   if (near) box.scrollTop = box.scrollHeight;
+  renderRoundBar();
 }
 
 function updateMessageEl(m, r) {
@@ -393,6 +407,7 @@ function updateMessageEl(m, r) {
   const near = isNearBottom(box);
   old.replaceWith(renderMessage(m, r));
   if (near) box.scrollTop = box.scrollHeight;
+  renderRoundBar();
 }
 
 function renderEmptyRoom() {
@@ -568,32 +583,130 @@ function renderMessage(m, r) {
   if (m.via === "demo") {
     body.append(h("div", { class: "msg-note", text: "연습용 데모 응답입니다. 실제 AI를 부르지 않았습니다." }));
   }
+  if (m.mode === "summary" && m.missing?.length) {
+    body.append(
+      h("div", { class: "msg-note msg-missing", text: `⚠ 빠진 답: ${m.missing.join(", ")} — 이 답 없이 정리했습니다.` })
+    );
+  }
   return el;
 }
 
-/** 큐 콜러 일 분배가 '대기' 상태일 때 라운드를 이어 가는 버튼 */
+/** 진행 중인 👑 라운드에서 기다리는 메시지(분배·답)에 '없이 진행' 버튼을 붙입니다. */
 function roundActions(m) {
-  if (m.role !== "plan" || m.roundStatus !== "waiting") return null;
-  const ready = m.status === "sent" && Boolean(m.text);
-  return h(
-    "div",
-    { class: "row msg-round" },
-    ready
-      ? h("button", {
-          class: "btn btn-primary btn-sm",
-          type: "button",
-          dataset: { act: "continue-round", id: m.id },
-          text: "▶ 이어서 진행 (각자 답 → 👑 정리)",
-        })
-      : null,
-    !ready
-      ? h("button", {
-          class: "btn btn-ghost btn-sm",
-          type: "button",
-          dataset: { act: "continue-round", id: m.id },
-          text: "분배 없이 진행",
-        })
-      : null
+  const r = state.rooms.find((x) => x.id === m.roomId);
+  const round = r?.round;
+  // 이미 받은 답·받는 중인 답에는 붙이지 않습니다.
+  if (!isActiveRound(round) || m.roundId !== round.id || m.status === "pending" || m.status === "sent") return null;
+  if (m.mode === "plan" && !round.assignees) {
+    return h(
+      "div",
+      { class: "row msg-round" },
+      h("button", {
+        class: "btn btn-ghost btn-sm",
+        type: "button",
+        dataset: { act: "round-skip-plan", id: m.id },
+        text: "분배 없이 진행",
+      })
+    );
+  }
+  if (m.mode === "answer" && !round.skipped.includes(m.authorId)) {
+    return h(
+      "div",
+      { class: "row msg-round" },
+      h("button", {
+        class: "btn btn-ghost btn-sm",
+        type: "button",
+        dataset: { act: "round-skip", id: m.authorId },
+        text: "이 답 없이 진행",
+      })
+    );
+  }
+  return null;
+}
+
+/** 진행 중인 👑 라운드: 누가 답했고 누구를 기다리는지, 다음에 누를 버튼 */
+function renderRoundBar() {
+  const box = $("#round-bar");
+  if (!box) return;
+  const r = room();
+  const round = r?.round;
+  clear(box);
+  if (!r || !isActiveRound(round)) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const act = nextRoundAction(r, round);
+  const busyHere = ui.busy && ui.runningRoomId === r.id;
+  const lead = findParticipant(r, round.leadId);
+
+  const chip = (label, stateName, title = "") =>
+    h("span", { class: "round-step", dataset: { state: stateName }, title, text: label });
+  const msgState = (m) =>
+    !m ? "todo" : m.status === "sent" && m.text ? "done" : m.status === "pending" ? "running" : "waiting";
+  const word = { todo: "", running: " …", waiting: " ⏸", done: " ✓", skipped: " (건너뜀)", gone: " (빠짐)" };
+
+  const plan = roundPlan(r, round);
+  const planState = round.planless ? "skipped" : msgState(plan);
+  const steps = [chip(`👑 분배${word[planState]}`, planState)];
+  for (const s of roundSteps(r, round)) {
+    const waitWord = s.state === "waiting" ? (s.message?.status === "bridge" ? " 🔗 콜 카드 대기" : " ⚠ 오류·멈춤") : word[s.state];
+    steps.push(chip(`${s.name}${waitWord}`, s.state));
+  }
+  if (!round.assignees) steps.push(chip("답 …", "todo"));
+  const summaryState = msgState(roundSummary(r, round));
+  steps.push(chip(`👑 정리${word[summaryState]}`, summaryState));
+
+  const buttons = [];
+  const btn = (text, act2, id = "", cls = "btn-outline") =>
+    h("button", { class: `btn ${cls} btn-xs`, type: "button", dataset: { act: act2, id }, text });
+  let note = "";
+  if (busyHere) {
+    note = "답을 받는 중입니다.";
+  } else if (ui.busy) {
+    note = "다른 방에서 답을 받는 중입니다. 끝나면 이어서 진행할 수 있습니다.";
+  } else if (act.type === "blocked") {
+    note = `${act.reason} 참가자에서 켜거나 라운드를 끝내 주세요.`;
+  } else if (act.type === "wait") {
+    const open = act.messages.filter((m) => m.status !== "pending");
+    const w = open[0];
+    if (!w) {
+      note = "다른 탭에서 답을 받는 중입니다.";
+    } else {
+      const who = w.authorName;
+      // 기다리는 답마다 받을 방법을 하나씩: 콜 카드 대기면 카드, 오류·멈춤이면 다시 시도
+      for (const m of open) {
+        if (m.status === "bridge") buttons.push(btn(`🔗 ${m.authorName} 콜 카드 열기`, "open-bridge", m.id, "btn-primary"));
+        else buttons.push(btn(`다시 시도 (${m.authorName})`, "retry", m.id));
+      }
+      if (act.phase === "plan") {
+        buttons.push(btn("분배 없이 진행", "round-skip-plan", w.id, "btn-ghost"));
+        note = `${who}의 일 분배를 기다립니다.`;
+      } else if (act.phase === "answer") {
+        const others = act.messages.length - 1; // 이 답을 빼도 기다릴 답이 남는지
+        buttons.push(btn(others ? `${who} 답 건너뛰기` : `${who} 답 없이 정리`, "round-skip", w.authorId, "btn-ghost"));
+        note = `맡긴 답이 다 모이면 👑 ${lead?.name || "큐 콜러"}가 정리합니다.`;
+      } else {
+        note = "마지막 정리를 기다립니다.";
+      }
+    }
+  } else if (["plan", "settle", "answer", "summary"].includes(act.type)) {
+    buttons.push(btn("▶ 이어서 진행", "round-resume", "", "btn-primary"));
+    note = "멈춘 라운드입니다. 이어서 진행하면 남은 차례부터 부릅니다.";
+  }
+  if (!busyHere) buttons.push(btn("라운드 끝내기", "round-end", "", "btn-ghost"));
+
+  const req = round.request.length > 28 ? `${round.request.slice(0, 28)}…` : round.request;
+  box.append(
+    h(
+      "div",
+      { class: "round-head" },
+      h("strong", { text: "👑 라운드" }),
+      h("span", { class: "muted", text: req ? ` · ${req}` : "" })
+    ),
+    h("div", { class: "round-steps" }, ...steps),
+    note ? h("p", { class: "round-note", text: note }) : null,
+    buttons.length ? h("div", { class: "row round-actions" }, ...buttons) : null
   );
 }
 
@@ -698,6 +811,10 @@ function bindEvents() {
   });
 
   $("#transcript").addEventListener("click", handleTranscriptClick);
+  $("#round-bar").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (btn) handleRoundAction(btn.dataset.act, btn.dataset.id);
+  });
 
   $("#modal-root").addEventListener("click", (e) => {
     if (e.target.matches("[data-close]")) closeModal();
@@ -749,8 +866,45 @@ async function handleTranscriptClick(e) {
     retryMessage(msg);
     return;
   }
-  if (act === "continue-round" && msg) {
-    continueLeadRound(r, msg);
+  if (act === "round-skip-plan" || act === "round-skip") handleRoundAction(act, id);
+}
+
+/** 라운드 막대·메시지의 라운드 버튼 */
+function handleRoundAction(act, id) {
+  const r = room();
+  const round = r?.round;
+  if (!r) return;
+  if (act === "open-bridge" || act === "retry") {
+    const msg = r.messages.find((m) => m.id === id);
+    if (!msg) return;
+    if (act === "retry") return retryMessage(msg);
+    return openBridge({ participantId: msg.authorId, msgId: msg.id, request: msg.request || "", mode: msg.mode || "answer" });
+  }
+  if (!isActiveRound(round)) return;
+  if (ui.busy) return toast("아직 답변을 받는 중입니다. ■ 멈추기를 누르거나 끝난 뒤 눌러 주세요.");
+  if (act === "round-resume") return resumeRound(r);
+  if (act === "round-skip-plan") {
+    skipRoundPlan(round);
+    touchRoom(r);
+    renderTranscript();
+    toast("분배 없이 방의 AI들에게 같은 요청으로 답을 받습니다.");
+    return resumeRound(r);
+  }
+  if (act === "round-skip") {
+    const p = findParticipant(r, id);
+    skipRoundStep(round, id);
+    touchRoom(r);
+    renderTranscript();
+    toast(`${p?.name || "그 AI"}의 답 없이 진행합니다. 정리에 빠진 답으로 표시됩니다.`);
+    return resumeRound(r);
+  }
+  if (act === "round-end") {
+    round.status = "cancelled";
+    touchRound(round);
+    touchRoom(r);
+    renderTranscript();
+    renderRoundBar();
+    toast("라운드를 끝냈습니다. 받은 답은 방에 그대로 있습니다.");
   }
 }
 
@@ -824,32 +978,27 @@ function handleLead() {
   const input = $("#composer-input");
   const text = input.value.trim();
 
-  // 입력이 비어 있고 분배를 기다리는 라운드가 있으면, 새 라운드 대신 그 요청으로 이어 갑니다.
-  if (!text) {
-    const waiting = latestWaitingPlan(r);
-    if (waiting) {
-      if (waiting.status === "sent" && waiting.text) return continueLeadRound(r, waiting);
-      if (waiting.status === "bridge" || waiting.canBridge) {
-        openBridge({ participantId: waiting.authorId, msgId: waiting.id, request: waiting.request, mode: "plan" });
-        toast("👑 일 분배를 콜 카드로 받아 올리면 이어서 진행합니다.");
+  // 입력이 비어 있고 진행 중인 라운드가 있으면, 새 라운드 대신 그 라운드를 이어 갑니다.
+  if (!text && isActiveRound(r.round)) {
+    const act = nextRoundAction(r, r.round);
+    if (act.type === "wait") {
+      const w = act.messages.find((m) => m.status === "bridge") || act.messages.find((m) => m.status === "error");
+      if (!w) return toast("다른 탭에서 답을 받는 중입니다.");
+      if (w.status === "bridge" || w.canBridge) {
+        openBridge({ participantId: w.authorId, msgId: w.id, request: w.request, mode: w.mode || "answer" });
+        toast("콜 카드로 답을 받아 올리면 라운드를 이어 갑니다.");
         return;
       }
-      return retryMessage(waiting);
+      return retryMessage(w);
     }
+    if (act.type === "blocked") return toast(act.reason);
+    return resumeRound(r);
   }
 
   const userMsg = text ? addUserMessage(text) : null;
   input.value = "";
   autoGrow(input);
   runLeadRound(text || "지금까지 대화를 하나의 결론으로 정리해 주세요.", userMsg ? [userMsg.id] : []);
-}
-
-function latestWaitingPlan(r) {
-  for (let i = r.messages.length - 1; i >= 0; i -= 1) {
-    const m = r.messages[i];
-    if (m.role === "plan" && m.roundStatus === "waiting") return m;
-  }
-  return null;
 }
 
 function setBusy(busy) {
@@ -861,6 +1010,7 @@ function setBusy(busy) {
   $("#composer-hint-text").textContent = busy
     ? "AI가 답하는 중입니다. 멈추려면 오른쪽 ■ 멈추기를 누르세요."
     : "Enter 전송 · Shift+Enter 줄바꿈 · @이름 호출 · 👑 큐 콜러 정리";
+  renderRoundBar();
 }
 
 function makeRunner(r, { insertAt = null } = {}) {
@@ -929,84 +1079,46 @@ async function runAnswers({ request, targets, planText = "", excludeIds = [] }) 
 }
 
 /**
- * 👑 큐 콜러 라운드: ① 일 분배 → ② 다른 AI들이 각자 답 → ③ 정리.
- * 분배를 바로 받지 못하면(콜 카드·오류·멈춤) 분배 메시지를 '대기'로 두고 멈춥니다.
- * 콜 카드로 분배를 올리거나 '이어서 진행'을 누르면 같은 요청으로 ②·③을 이어 갑니다.
+ * 👑 큐 콜러 라운드: ① 일 분배 → ② 맡은 AI들이 각자 답 → ③ 정리.
+ * 라운드 상태는 room.round에 저장합니다(새로고침·여러 탭에서도 이어 가게). 진행 판단은 core/round.js.
+ * 분배나 답을 바로 받지 못하면(콜 카드·오류·멈춤) 그 자리에서 멈추고, 맡긴 답이 다 모이기 전에는 정리하지 않습니다.
  */
 async function runLeadRound(request, excludeIds = []) {
   const r = room();
   const lead = r ? leadAi(r) : null;
   if (!r || !lead || ui.busy) return;
 
-  // 새 라운드를 시작하면 앞서 기다리던 라운드는 내려놓습니다.
-  for (const m of r.messages) if (m.role === "plan" && m.roundStatus === "waiting") m.roundStatus = null;
-  const targets = activeAis(r).filter((p) => p.id !== lead.id);
-
-  await withRun(r, async (runner) => {
-    const planMsg = await runner.runOne(lead, {
-      request,
-      mode: "plan",
-      targets: targets.map((t) => t.name),
-      excludeIds,
-    });
-
-    if (planMsg.status === "sent" && planMsg.text) {
-      planMsg.roundStatus = "done";
-      touchRoom(r);
-      const finished = await runRoundRest(runner, r, lead, planMsg);
-      if (!aborted()) maybeOpenBridge([planMsg, ...finished]);
-      return;
-    }
-
-    planMsg.roundStatus = "waiting";
-    touchRoom(r);
-    if (aborted()) {
-      renderTranscript();
-      return;
-    }
-    addSystemMessage(
-      `👑 ${lead.name}의 일 분배를 기다립니다. 콜 카드로 분배를 받아 [방에 올리기]를 누르면 ` +
-        `나머지 AI 답변과 👑 정리로 이어집니다. 분배 없이 가려면 '분배 없이 진행'을 누르세요.`,
-      r
-    );
-    maybeOpenBridge([planMsg]);
-  });
-}
-
-/** 라운드의 ②·③: 다른 AI들이 분배대로 답하고, 큐 콜러가 정리합니다. */
-async function runRoundRest(runner, r, lead, planMsg) {
-  const planText = planMsg.status === "sent" ? planMsg.text : "";
-  const request = planMsg.request || "";
-  const base = planMsg.contextExcludeIds || [];
-  // 분배문은 [큐 콜러의 분배]로 따로 들어가므로 답변 프롬프트의 대화 기록에서는 뺍니다.
-  const answerExclude = planText ? [...base, planMsg.id] : base;
-  const targets = activeAis(r).filter((p) => p.id !== lead.id);
-  const finished = [];
-  for (const target of targets) {
-    if (aborted()) return finished;
-    finished.push(await runner.runOne(target, { request, mode: "answer", planText, excludeIds: answerExclude }));
+  // 새 라운드를 시작하면 앞서 진행하던 라운드는 내려놓습니다(받은 답은 방에 남음).
+  if (isActiveRound(r.round)) {
+    r.round.status = "cancelled";
+    touchRound(r.round);
   }
-  if (!aborted()) finished.push(await runner.runOne(lead, { request, mode: "summary", excludeIds: base }));
-  return finished;
+  r.round = createRound({ request, leadId: lead.id, excludeIds });
+  touchRoom(r);
+  await withRun(r, (runner) => driveRound(runner, r));
 }
 
-/** 대기 중인 일 분배에서 라운드를 이어 갑니다(콜 카드로 분배를 올린 뒤, 또는 '분배 없이 진행'). */
-function continueLeadRound(roomRef, planRef) {
+/** 라운드를 할 수 있는 데까지 진행하고, 콜 카드를 기다리면 그 카드를 엽니다. */
+async function driveRound(runner, r) {
+  const last = await driveRoundSteps({ room: r, runner, stopped: aborted, onChange: () => touchRoom(r) });
+  if (last.type === "wait" && !aborted()) maybeOpenBridge(last.messages);
+  renderRoundBar();
+}
+
+/** 멈춘(기다리던) 라운드를 이어 갑니다: 콜 카드 답을 올린 뒤, '이어서 진행', '이 답 없이'. */
+function resumeRound(roomRef) {
   // 다른 탭과 합치는 사이 객체가 바뀌었을 수 있어 id로 다시 찾습니다.
   const r = state.rooms.find((x) => x.id === roomRef?.id);
-  const planMsg = r?.messages.find((m) => m.id === planRef?.id);
-  if (!r || !planMsg) return;
-  if (ui.busy) return toast("아직 답변을 받는 중입니다.");
-  const lead = findParticipant(r, planMsg.authorId) || leadAi(r);
-  if (!lead) return toast("이 방에 👑 큐 콜러가 없어 이어 갈 수 없습니다.");
-
-  planMsg.roundStatus = "done";
-  touchRoom(r);
-  renderTranscript();
-  withRun(r, async (runner) => {
-    const finished = await runRoundRest(runner, r, lead, planMsg);
-    if (!aborted()) maybeOpenBridge(finished);
-  });
+  if (!r || !isActiveRound(r.round)) return;
+  if (ui.busy) return toast("아직 답변을 받는 중입니다. 끝난 뒤 라운드 막대의 '이어서 진행'을 눌러 주세요.");
+  if (otherTabRunning(repo.storage)) return toast("다른 탭에서 답을 받는 중입니다. 그 탭이 끝난 뒤 이어서 진행해 주세요.");
+  const act = nextRoundAction(r, r.round);
+  if (act.type === "blocked") return toast(act.reason);
+  if (act.type === "wait") {
+    renderRoundBar();
+    return maybeOpenBridge(act.messages);
+  }
+  withRun(r, (runner) => driveRound(runner, r));
 }
 
 function maybeOpenBridge(messages) {
@@ -1033,44 +1145,32 @@ function retryMessage(msg) {
   if (!r || !p) return;
   if (ui.busy) return toast("아직 답변을 받는 중입니다.");
 
-  const wasWaitingPlan = msg.role === "plan" && msg.roundStatus === "waiting";
   const at = r.messages.findIndex((m) => m.id === msg.id);
   r.messages = r.messages.filter((m) => m.id !== msg.id);
   ui.deletedMessageIds.add(msg.id);
   touchRoom(r);
   renderTranscript();
 
-  const mode = msg.mode || "answer";
-  withRun(r, async (runner) => {
-    const retried = await runner.runOne(p, {
-      request: msg.request || "",
-      mode,
-      planText: msg.planText || "",
-      targets: msg.targets || [],
-      excludeIds: msg.contextExcludeIds || [],
-    });
-    // 기다리던 일 분배를 다시 받았으면 라운드를 이어 갑니다.
-    if (wasWaitingPlan) {
-      if (retried.status === "sent" && retried.text && !aborted()) {
-        retried.roundStatus = "done";
-        touchRoom(r);
-        const finished = await runRoundRest(runner, r, p, retried);
-        if (!aborted()) maybeOpenBridge([retried, ...finished]);
-        return;
-      }
-      retried.roundStatus = "waiting";
-      touchRoom(r);
-      renderTranscript();
-    }
-    if (!aborted()) maybeOpenBridge([retried]);
-  }, { insertAt: at });
-}
-
-function addSystemMessage(text, r = room()) {
-  if (!r) return;
-  r.messages.push(createMessage({ roomId: r.id, kind: "system", text }));
-  touchRoom(r);
-  renderTranscript();
+  const inRound = Boolean(msg.roundId) && isActiveRound(r.round) && r.round.id === msg.roundId;
+  withRun(
+    r,
+    async (runner) => {
+      const retried = await runner.runOne(p, {
+        request: msg.request || "",
+        mode: msg.mode || "answer",
+        planText: msg.planText || "",
+        targets: msg.targets || [],
+        excludeIds: msg.contextExcludeIds || [],
+        roundId: msg.roundId || null,
+        missing: msg.missing || [],
+      });
+      if (aborted()) return;
+      // 라운드의 분배·답·정리를 다시 받았으면 라운드를 이어 갑니다.
+      if (inRound) return driveRound(runner, r);
+      maybeOpenBridge([retried]);
+    },
+    { insertAt: at }
+  );
 }
 
 /* ── 방 전환 ────────────────────────────────────────── */
@@ -2029,7 +2129,7 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
         onclick: () => {
           const answer = answerArea.value.trim();
           if (!answer) return toast("답변을 붙여 넣어 주세요.");
-          const continueRound = msg?.role === "plan" && msg.roundStatus === "waiting";
+          const continueRound = Boolean(msg?.roundId) && isActiveRound(r.round) && r.round.id === msg.roundId;
           if (msg) {
             Object.assign(msg, { text: answer, status: "sent", via: "bridge", error: null, card: null });
           } else {
@@ -2051,10 +2151,16 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
           closeModal();
           if (continueRound) {
             if (ui.busy) {
-              toast("일 분배를 올렸습니다. 지금 답을 받는 중이라, 끝난 뒤 '이어서 진행'을 눌러 주세요.");
+              toast(`${p.name} 답을 올렸습니다. 지금 답을 받는 중이라, 끝난 뒤 라운드 막대의 '이어서 진행'을 눌러 주세요.`);
+              renderRoundBar();
             } else {
-              toast("일 분배를 올렸습니다. 나머지 AI 답변과 👑 정리로 이어 갑니다.");
-              continueLeadRound(r, msg);
+              const next = nextRoundAction(r, r.round);
+              toast(
+                next.type === "summary"
+                  ? `${p.name} 답을 올렸습니다. 맡긴 답이 다 모여 👑 정리로 갑니다.`
+                  : `${p.name} 답을 올렸습니다. 라운드를 이어 갑니다.`
+              );
+              resumeRound(r);
             }
             return;
           }
