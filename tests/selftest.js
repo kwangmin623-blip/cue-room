@@ -39,6 +39,7 @@ import { resolveRoute, callAI, cardForMessage, createRunner } from "../src/core/
 import { parsePlan } from "../src/core/plan.js";
 import * as demo from "../src/providers/demo.js";
 import {
+  applyEditedRequest,
   createRound,
   driveRound,
   isActiveRound,
@@ -1158,6 +1159,64 @@ export async function runSelftest() {
   await test("처음 쓰는 사람의 기본 이름은 '나'", () => {
     assert.equal(emptyState().settings.humanName, "나");
     assert.equal(createRoom({ presetKey: "blog" }).participants[0].name, "나");
+  });
+
+
+  /* ── 17. 콜 카드에서 고친 요청 ─────────────────── */
+  describe("17. 콜 카드에서 고친 요청이 라운드에 반영된다");
+
+  await test("'프롬프트 다시 만들기'는 처음 카드와 같은 내용(요청 한 번)을 만든다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    const me = r.participants[0];
+    const userMsg = createMessage({ roomId: r.id, kind: "text", authorId: me.id, authorName: "나", text: "카드요청문구 정리해 줘" });
+    r.messages.push(userMsg);
+    startRound(r);
+    r.round.request = "카드요청문구 정리해 줘";
+    r.round.excludeIds = [userMsg.id];
+    const runner = createRunner({ room: r, settings: { keys: {}, models: {} }, signal: null, onAdd: (m) => r.messages.push(m), onUpdate: () => {} });
+    const last = await driveRound({ room: r, runner });
+    const plan = last.messages[0];
+    const lead = leadAi(r);
+    const first = cardForMessage(r, plan, lead);
+    assert.equal(first, plan.card, "처음 카드 = 저장 전 카드");
+    const rebuilt = cardForMessage(r, plan, lead, { request: plan.request });
+    assert.equal(rebuilt, first, "요청을 안 바꾸고 다시 만들면 같음");
+    assert.equal(rebuilt.split("카드요청문구").length - 1, 1, "요청은 한 번만(대화 기록에서 제외)");
+    const edited = cardForMessage(r, plan, lead, { request: "고친요청문구" });
+    assert.match(edited, /\[요청\]\n고친요청문구/);
+    assert.equal(edited.split("카드요청문구").length - 1, 0, "고친 카드에도 옛 요청이 대화로 새지 않음");
+  });
+
+  await test("분배 카드에서 요청을 고쳐 올리면 다음 AI들과 정리가 고친 요청을 받는다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 피크리: "bridge" }) });
+    const plan = r.messages.find((m) => m.mode === "plan");
+    assert.ok(applyEditedRequest(r, plan, "  고친 요청  "), "라운드 요청이 바뀜");
+    Object.assign(plan, { status: "sent", text: "맡길 일:\n1. 클로드: 목차\n내 정리: 묶기" });
+    assert.equal(plan.request, "고친 요청");
+    assert.equal(r.round.request, "고친 요청");
+    const seen = [];
+    const run = fakeRunner(r);
+    const orig = run.runOne;
+    run.runOne = (p, opts) => {
+      seen.push(`${p.name}:${opts.request}`);
+      return orig(p, opts);
+    };
+    await driveRound({ room: r, runner: run });
+    assert.deepEqual(seen, ["클로드:고친 요청", "피크리:고친 요청"]);
+  });
+
+  await test("분배가 아닌 답 카드에서 고친 요청은 그 메시지에만 남는다", async () => {
+    const r = createRoom({ presetKey: "blog" });
+    startRound(r);
+    await driveRound({ room: r, runner: fakeRunner(r, { 챗GPT: "bridge" }) });
+    const ans = r.messages.find((m) => m.authorName === "챗GPT");
+    assert.equal(applyEditedRequest(r, ans, "챗GPT만 다르게"), false);
+    assert.equal(ans.request, "챗GPT만 다르게");
+    assert.equal(r.round.request, "블로그 주제");
+    assert.equal(applyEditedRequest(r, ans, "   "), false, "빈 요청은 무시");
+    assert.equal(ans.request, "챗GPT만 다르게");
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
