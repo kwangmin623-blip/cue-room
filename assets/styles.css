@@ -505,8 +505,9 @@ html[data-theme="light"] .btn-primary {
 }
 .crew-item .c-side {
   display: flex; flex-direction: column; align-items: flex-end; gap: 3px;
-  flex: none; max-width: 76px; text-align: right;
+  flex: none; max-width: 76px; min-width: 0; text-align: right;
 }
+.crew-item .c-side .c-role { max-width: 100%; }
 .crew-item.is-off { opacity: 0.5; }
 .crew-item .c-flag { font-size: 11px; }
 .crew-actions { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 6px; }

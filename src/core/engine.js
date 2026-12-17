@@ -17,7 +17,11 @@ import { callAdapter } from "../providers/index.js";
 export function resolveRoute(participant, settings) {
   const providerId = participant.provider || "bridge";
   const meta = PROVIDERS[providerId] || PROVIDERS.bridge;
-  const model = (participant.model || settings?.models?.[providerId] || meta.defaultModel || "").trim();
+  // 참가자에 모델을 넣었으면 그것이 우선, 비었으면 설정의 기본 모델, 그것도 없으면 제공자 기본값.
+  const own = (participant.model || "").trim();
+  const fromSettings = (settings?.models?.[providerId] || "").trim();
+  const model = own || fromSettings || meta.defaultModel || "";
+  const modelSource = own ? "participant" : fromSettings ? "settings" : "default";
 
   if (providerId === "demo") return { mode: "demo", providerId, model: "", search: "none" };
   if (!meta.needsKey) {
@@ -39,7 +43,7 @@ export function resolveRoute(participant, settings) {
   }
   // 검색 도구는 제미나이 + 설정의 '구글 검색'을 켰을 때만 붙습니다.
   const search = providerId === "gemini" && settings?.geminiSearch === true ? "grounded" : "none";
-  return { mode: "api", providerId, key, model: model || meta.defaultModel, search };
+  return { mode: "api", providerId, key, model: model || meta.defaultModel, modelSource, search };
 }
 
 export function preparePrompts({

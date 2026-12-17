@@ -53,7 +53,7 @@ AI는 각자 자기 역할로 답하고, **👑 큐 콜러**(팀장 AI)가 누�
 | OpenAI | `gpt-4o-mini` | https://platform.openai.com/api-keys |
 | Anthropic | `claude-sonnet-4-5` | https://console.anthropic.com/settings/keys |
 
-- 모델 이름은 참가자 편집 또는 설정에서 바꿀 수 있습니다. (모델 이름은 각 회사 사정에 따라 바뀝니다.)
+- 모델은 `설정 → 기본 모델`을 따릅니다. 참가자 편집에서 모델을 따로 넣으면 그 참가자는 **참가자 모델이 우선**합니다(참가자 목록에 '지정 모델'로 표시). (모델 이름은 각 회사 사정에 따라 바뀝니다.)
 - 사용료는 **그 키의 계정**에서 나갑니다. 큐룸은 따로 돈을 받지 않습니다.
 - Anthropic은 브라우저 직접 호출용 헤더(`anthropic-dangerous-direct-browser-access`)를 붙여 보냅니다.
 - **AI는 기본적으로 인터넷 검색을 하지 않습니다.** 대화와 붙여 넣은 자료 안에서만 답하고, 확인이 필요한 사실은 '확인 필요'로 적게 합니다.
