@@ -20,6 +20,7 @@ import {
   participantFromLibrary,
 } from "../src/core/models.js";
 import { parseMentions, reservedNameReason, stripMentions } from "../src/core/mentions.js";
+import { ANSWER_LENGTHS, answerLengthFor, answerLengthTag } from "../src/core/models.js";
 import { WORKSPACE_RULES, buildCallCard, buildSystemPrompt, buildTranscript, buildUserPrompt } from "../src/core/prompt.js";
 import { roomToMarkdown, roomToPlainText } from "../src/core/export.js";
 import {
@@ -38,7 +39,7 @@ import {
   otherTabRunning,
   serializeState,
 } from "../src/core/repository.js";
-import { resolveRoute, callAI, cardForMessage, createRunner } from "../src/core/engine.js";
+import { resolveRoute, callAI, cardForMessage, createRunner, preparePrompts } from "../src/core/engine.js";
 import { parsePlan } from "../src/core/plan.js";
 import * as demo from "../src/providers/demo.js";
 import {
@@ -1394,6 +1395,48 @@ export async function runSelftest() {
     assert.equal(by("직접AI"), "gpt-4o-mini", "기본 목록이 아닌 AI는 건드리지 않음");
     const now = normalizeState({ ...old, schemaVersion: 6 }).rooms[0];
     assert.equal(now.participants.find((p) => p.name === "클로드").model, "claude-sonnet-4-5", "v6 저장본에서 일부러 넣은 값은 남김");
+  });
+
+
+  /* ── 20. 답 길이 ─────────────────────────────── */
+  describe("20. 답 길이를 방·요청마다 조절");
+
+  await test("방 설정이 프롬프트에 들어가고, 유튜브 대본실은 처음부터 길게", () => {
+    const blog = createRoom({ presetKey: "blog" });
+    const yt = createRoom({ presetKey: "youtube" });
+    assert.equal(blog.settings.answerLength, "normal");
+    assert.equal(yt.settings.answerLength, "long");
+    const claude = yt.participants.find((p) => p.name === "클로드");
+    const p1 = preparePrompts({ room: yt, participant: claude, request: "3분짜리 대본 써 줘" });
+    assert.match(p1.system, /1,500~3,000자/);
+    assert.match(p1.card, /1,500~3,000자/, "콜 카드에도 같은 길이 규칙");
+    const bc = blog.participants.find((p) => p.name === "클로드");
+    assert.match(preparePrompts({ room: blog, participant: bc, request: "목차" }).system, /300~700자/);
+    blog.settings.answerLength = "free";
+    assert.match(preparePrompts({ room: blog, participant: bc, request: "목차" }).system, /길이는 정해 두지 않는다/);
+  });
+
+  await test("요청의 #길게·#짧게 꼬리표가 방 설정보다 우선하고, 분배는 늘 짧게", () => {
+    const r = createRoom({ presetKey: "blog" });
+    assert.equal(answerLengthTag("초안 써 줘 #길게"), "long");
+    assert.equal(answerLengthTag("#길게 말고 #짧게"), "short", "마지막 꼬리표");
+    assert.equal(answerLengthTag("#길게하다"), null, "낱말 중간은 꼬리표가 아님");
+    assert.equal(answerLengthTag("그냥 요청"), null);
+    assert.equal(answerLengthFor(r, "초안 #길게"), "long");
+    assert.equal(answerLengthFor(r, "초안"), "normal");
+    r.settings.answerLength = "이상한값";
+    assert.equal(answerLengthFor(r, ""), "normal");
+    const lead = r.participants.find((p) => p.isLead);
+    const plan = preparePrompts({ room: r, participant: lead, request: "초안 #길게", mode: "plan" });
+    assert.match(plan.system, /300~700자/, "분배 프롬프트는 늘리지 않음");
+    const sum = preparePrompts({ room: r, participant: lead, request: "초안 #길게", mode: "summary" });
+    assert.match(sum.system, /1,500~3,000자/);
+    assert.ok(Object.keys(ANSWER_LENGTHS).length >= 4);
+  });
+
+  await test("저장본의 답 길이 값을 보정한다", () => {
+    const st = normalizeState({ rooms: [{ title: "a", settings: { answerLength: 5 } }, { title: "b" }, { title: "c", settings: { answerLength: "short" } }] });
+    assert.deepEqual(st.rooms.map((x) => x.settings.answerLength), ["normal", "normal", "short"]);
   });
 
   const passed = results.filter((r) => r.type === "pass").length;

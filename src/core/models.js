@@ -96,6 +96,51 @@ export function libraryRolePrompt(libraryKey) {
   return AI_LIBRARY.find((a) => a.key === key)?.rolePrompt || null;
 }
 
+/**
+ * 답 길이. 방마다 기본값을 고르고(방 메뉴 → 답 길이), 요청 한 번만 바꾸려면 요청에 #짧게·#길게·#제한없음을 적습니다.
+ * rule은 AI에게 보내는 공통 규칙 한 줄입니다.
+ */
+export const ANSWER_LENGTHS = {
+  short: { label: "짧게", hint: "150~300자", tag: "#짧게", rule: "답은 150~300자로 짧게. 핵심만 쓴다." },
+  normal: { label: "보통", hint: "300~700자", tag: "#보통", rule: "답은 보통 300~700자. 길게 늘어놓지 않는다." },
+  long: {
+    label: "길게",
+    hint: "1,500~3,000자 · 블로그 초안·대본",
+    tag: "#길게",
+    rule: "이번 답은 길게 써도 된다(1,500~3,000자). 블로그 초안·대본처럼 완성된 글이 필요하면 끝까지 쓴다. 군더더기로 늘리지는 않는다.",
+  },
+  free: {
+    label: "제한 없음",
+    hint: "필요한 만큼",
+    tag: "#제한없음",
+    rule: "답 길이는 정해 두지 않는다. 요청에 필요한 만큼 쓰되 군더더기로 늘리지 않는다.",
+  },
+};
+export const DEFAULT_ANSWER_LENGTH = "normal";
+
+/** 요청 글에 붙인 길이 꼬리표(#길게 등)를 찾습니다. 없으면 null. */
+export function answerLengthTag(request) {
+  const text = String(request || "");
+  let found = null;
+  let at = -1;
+  for (const [key, v] of Object.entries(ANSWER_LENGTHS)) {
+    const i = text.lastIndexOf(v.tag);
+    if (i > at && !/[가-힣A-Za-z0-9]/.test(text.charAt(i + v.tag.length))) {
+      found = key;
+      at = i;
+    }
+  }
+  return found;
+}
+
+/** 이번 요청에 쓸 답 길이: 요청의 꼬리표 > 방 설정 > 보통 */
+export function answerLengthFor(room, request = "") {
+  const tag = answerLengthTag(request);
+  if (tag) return tag;
+  const own = room?.settings?.answerLength;
+  return ANSWER_LENGTHS[own] ? own : DEFAULT_ANSWER_LENGTH;
+}
+
 /** 기본 방 프리셋 */
 export const PRESETS = [
   {
@@ -114,7 +159,9 @@ export const PRESETS = [
     desc: "얼굴 없는 에세이 톡 '글토크' 톤 대본·콘티",
     aiKeys: ["claude", "muse", "chatgpt"],
     leadKey: "claude",
-    intro: "유튜브 대본실이에요. 대본·콘티·제목·썸네일 문구까지 이어서 만들어요.",
+    // 대본은 짧게 끊으면 쓸 수가 없어 처음부터 길게 둡니다(방 메뉴 → 답 길이에서 바꿀 수 있음).
+    answerLength: "long",
+    intro: "유튜브 대본실이에요. 대본·콘티·제목·썸네일 문구까지 이어서 만들어요. 답은 '길게'로 맞춰 두었어요.",
   },
   {
     key: "polish",
@@ -267,7 +314,7 @@ export function createRoom({ title, emoji = null, presetKey = null, humanName = 
     updatedAt: nowIso(),
     participants: [],
     messages: [],
-    settings: { retentionDays: null, autoLead: true },
+    settings: { retentionDays: null, autoLead: true, answerLength: preset?.answerLength || DEFAULT_ANSWER_LENGTH },
     // 진행 중(또는 마지막) 👑 큐 콜러 라운드. src/core/round.js 참고.
     round: null,
   };
@@ -325,12 +372,16 @@ export function normalizeRoom(room, { warnings = null, fromVersion = SCHEMA_VERS
     updatedAt: isoOr(src.updatedAt, created),
     participants: fixParticipants(rawParts.filter(isObj).map((p) => normalizeParticipant(p, { warn, fromVersion })), warn),
     messages: dedupeIds(rawMsgs.filter(isObj).map(normalizeMessage), "m", () => warn("겹치는 메시지 id를 새로 매겼습니다.")),
-    settings: Object.assign({ retentionDays: null, autoLead: true }, isObj(src.settings) ? src.settings : {}),
+    settings: Object.assign(
+      { retentionDays: null, autoLead: true, answerLength: DEFAULT_ANSWER_LENGTH },
+      isObj(src.settings) ? src.settings : {}
+    ),
   };
   if (!out.participants.some((p) => p.kind === "human")) {
     out.participants.unshift(createHuman("나"));
   }
   for (const m of out.messages) if (!m.roomId) m.roomId = out.id;
+  if (!ANSWER_LENGTHS[out.settings.answerLength]) out.settings.answerLength = DEFAULT_ANSWER_LENGTH;
   // v4: 라운드 상태를 room.round에 둡니다. 옛 저장본의 '분배 대기'는 라운드로 옮깁니다.
   out.round = normalizeRound(src.round);
   if (!out.round) {
