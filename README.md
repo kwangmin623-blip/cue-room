@@ -114,7 +114,8 @@ AI는 각자 자기 역할로 답하고, **👑 큐 콜러**(팀장 AI)가 누�
 5. `localStorage` 스키마를 바꾸면 `SCHEMA_VERSION`을 올리고 `normalizeState()`에 이전 데이터 보정을 넣습니다.
 6. 작업 후 **자체 점검**을 돌립니다.
    - 브라우저: https://kwangmin623-blip.github.io/cue-room/tests/
-   - Node: `node scripts/selftest.mjs`
+   - Node: `node scripts/selftest.mjs` (문법 검사까지: `npm run check`)
+   - GitHub: PR을 올리거나 `main`에 푸시하면 [selftest 워크플로](.github/workflows/selftest.yml)가 Node 20·22에서 문법 검사·자체 점검·키 모양 검사를 돌립니다.
 
 ### 역할 나눠 맡기 (제안)
 | AI | 잘 맞는 일 |
