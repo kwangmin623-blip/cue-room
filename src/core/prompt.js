@@ -25,13 +25,32 @@ const LEAD_RULES =
   "너는 이 방의 '큐 콜러(팀장 AI)'다. 공연에서 큐 사인을 외치듯, 누가 언제 답할지 순서를 잡고 마지막에 하나로 정리한다. " +
   "AI들이 한꺼번에 떠들지 않게 하고, 겹치는 일은 한 명에게만 맡긴다.";
 
-export function buildSystemPrompt(participant, room) {
+/**
+ * 이번 답에서 검색을 할 수 있는지에 따라 붙는 규칙.
+ *  - none     : API 호출, 검색 도구 없음
+ *  - grounded : 제미나이 + 구글 검색(앱이 출처를 붙임)
+ *  - unknown  : 콜 카드(붙여 넣는 AI 앱이 검색할 수 있을지 모름)
+ */
+export const SEARCH_RULES = {
+  none:
+    "이번 답에는 인터넷 검색 도구가 없다. 최신 정보·수치를 찾아본 것처럼 쓰지 않는다. " +
+    "확인이 필요한 사실은 '확인 필요'로 표시하고, 검색 날짜·출처·링크를 지어내지 않는다.",
+  grounded:
+    "이번 답에는 구글 검색을 쓸 수 있다. 검색으로 확인한 것만 확인했다고 쓴다. " +
+    "출처 목록은 앱이 검색 결과에서 직접 붙이므로, 출처·날짜·링크를 본문에 지어내지 않는다.",
+  unknown:
+    "검색할 수 있으면 직접 확인한 출처만 링크로 적고, 검색할 수 없으면 '확인 필요'로 표시한다. " +
+    "출처·날짜·링크를 지어내지 않는다.",
+};
+
+export function buildSystemPrompt(participant, room, { search = "unknown" } = {}) {
   const lines = [];
   lines.push(`너는 '${participant.name}'다. 이 이름으로 방에 답한다.`);
   if (participant.rolePrompt) lines.push(participant.rolePrompt.trim());
   lines.push("");
   lines.push("[작업실 공통 규칙]");
   lines.push(`- ${WORKSPACE_RULES}`);
+  lines.push(`- ${SEARCH_RULES[search] || SEARCH_RULES.unknown}`);
   if (participant.isLead) {
     lines.push("");
     lines.push(`[큐 콜러] ${LEAD_RULES}`);

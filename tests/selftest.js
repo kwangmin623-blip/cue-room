@@ -1053,6 +1053,75 @@ export async function runSelftest() {
     assert.deepEqual(got.assignees.map((id) => r.participants.find((p) => p.id === id).name), ["클로드", "챗GPT"]);
   });
 
+
+  /* ── 15. 사실 확인 역할과 실제 기능 ─────────────── */
+  describe("15. 제미나이 역할과 검색 기능 맞추기");
+
+  await test("기본 제미나이 역할은 검색을 한다고 말하지 않는다", () => {
+    const g = AI_LIBRARY.find((a) => a.key === "gemini");
+    assert.ok(!/최신 정보와 수치를 찾아|검색해서 알게 된/.test(g.rolePrompt), "검색했다고 말하는 옛 문구가 없어야 함");
+    assert.match(g.rolePrompt, /지어내지 않는다/);
+  });
+
+  await test("검색 도구가 없는 API 호출에는 '검색 없음' 규칙, 콜 카드에는 '지어내지 않기' 규칙", () => {
+    const r = createRoom({ presetKey: "free" });
+    const gp = r.participants.find((p) => p.name === "제미나이");
+    const settings = { keys: { gemini: "k" }, models: {} };
+    assert.equal(resolveRoute(gp, settings).search, "none");
+    assert.equal(resolveRoute(gp, { ...settings, geminiSearch: true }).search, "grounded");
+    const op = r.participants.find((p) => p.name === "챗GPT");
+    assert.equal(resolveRoute(op, { keys: { openai: "k" }, models: {}, geminiSearch: true }).search, "none", "검색은 제미나이만");
+    assert.match(buildSystemPrompt(gp, r, { search: "none" }), /인터넷 검색 도구가 없다/);
+    assert.match(buildSystemPrompt(gp, r, { search: "grounded" }), /구글 검색을 쓸 수 있다/);
+    assert.match(buildSystemPrompt(gp, r), /출처·날짜·링크를 지어내지 않는다/);
+  });
+
+  await test("구글 검색을 켜면 요청에 검색 도구가 붙고, 출처는 API가 준 링크만 붙는다", async () => {
+    let body = null;
+    const text = await withFetch(
+      async (url, opts) => {
+        body = JSON.parse(opts.body);
+        return fakeRes({
+          candidates: [
+            {
+              content: { parts: [{ text: "2026년 기준 수치는 이렇습니다." }] },
+              finishReason: "STOP",
+              groundingMetadata: {
+                webSearchQueries: ["블로그 통계 2026"],
+                groundingChunks: [
+                  { web: { uri: "https://example.com/a", title: "예시 A" } },
+                  { web: { uri: "https://example.com/a", title: "중복" } },
+                  { web: { uri: "https://example.org/b", title: "예시 B" } },
+                ],
+              },
+            },
+          ],
+        });
+      },
+      () => gemini.complete({ apiKey: "k", model: "m", system: "s", prompt: "p", search: true })
+    );
+    assert.deepEqual(body.tools, [{ google_search: {} }]);
+    assert.match(text, /검색 출처/);
+    assert.match(text, /1\. 예시 A — https:\/\/example\.com\/a/);
+    assert.match(text, /2\. 예시 B — https:\/\/example\.org\/b/);
+    assert.ok(!/중복/.test(text), "같은 링크는 한 번만");
+    assert.match(text, /검색어: 블로그 통계 2026/);
+  });
+
+  await test("구글 검색을 끄면(기본) 검색 도구를 붙이지 않는다", async () => {
+    let body = null;
+    const text = await withFetch(
+      async (url, opts) => {
+        body = JSON.parse(opts.body);
+        return fakeRes({ candidates: [{ content: { parts: [{ text: "답" }] }, finishReason: "STOP" }] });
+      },
+      () => gemini.complete({ apiKey: "k", model: "m", system: "s", prompt: "p" })
+    );
+    assert.equal(body.tools, undefined);
+    assert.equal(text, "답");
+    assert.equal(normalizeState({ settings: {} }).settings.geminiSearch, false);
+  });
+
   const passed = results.filter((r) => r.type === "pass").length;
   const failures = results.filter((r) => r.type === "fail");
   return { results, passed, failed: failures.length, failures };

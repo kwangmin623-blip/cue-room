@@ -2,7 +2,8 @@
  * index.js — AI 제공자 어댑터 레지스트리
  *
  * 새 AI를 붙일 때는 여기에 어댑터 하나를 추가하면 됩니다.
- * 어댑터 규약: async complete({ apiKey, model, system, prompt, signal, participant }) -> string
+ * 어댑터 규약: async complete({ apiKey, model, system, prompt, signal, participant, search }) -> string
+ *   search: true면 검색 도구를 붙여도 됨(지금은 제미나이만 씀). 출처는 어댑터가 API 응답에서 직접 붙입니다.
  */
 import * as gemini from "./gemini.js";
 import * as openai from "./openai.js";

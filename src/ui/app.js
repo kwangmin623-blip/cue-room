@@ -1838,6 +1838,14 @@ function openSettings() {
     checked: s.rememberKeys === true,
   });
 
+  const geminiSearch = switchRow({
+    title: "제미나이에게 구글 검색 쓰게 하기",
+    desc:
+      "켜면 제미나이 API 답에 구글 검색 결과를 쓰고, 실제 출처 링크를 답 끝에 붙입니다. " +
+      "검색은 무료 키에서 막히거나 요청마다 사용료가 따로 들 수 있습니다(Google AI Studio 요금 확인). 끄면(기본) 검색 없이 주어진 자료 안에서만 점검합니다.",
+    checked: s.geminiSearch === true,
+  });
+
   const autoBridge = switchRow({
     title: "키 없는 AI를 부르면 콜 카드를 바로 열기",
     desc: "끄면 대화에 '콜 카드 열기' 버튼만 남깁니다.",
@@ -1898,6 +1906,7 @@ function openSettings() {
       }),
       ...blocks,
       rememberKeys.el,
+      geminiSearch.el,
       h("p", {
         class: "help",
         text: "키 발급: 제미나이는 aistudio.google.com/apikey (무료), OpenAI는 platform.openai.com/api-keys, Anthropic은 console.anthropic.com/settings/keys",
@@ -1970,6 +1979,7 @@ function openSettings() {
           state.settings.humanName = name;
           state.settings.theme = themeSelect.value;
           state.settings.autoOpenBridge = autoBridge.get();
+          state.settings.geminiSearch = geminiSearch.get();
           state.settings.rememberKeys = rememberKeys.get();
           for (const id of Object.keys(keyInputs)) {
             const value = keyInputs[id].value.trim();
