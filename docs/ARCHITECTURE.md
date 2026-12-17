@@ -51,7 +51,7 @@ index.html · assets/styles.css
 | `createdAt` / `updatedAt` | ISO string | |
 | `participants` | Participant[] | 사람 + AI |
 | `messages` | Message[] | 대화 |
-| `settings` | `{ retentionDays, autoLead }` | 보관기간(2차), 자동 분배 |
+| `settings` | `{ retentionDays, autoLead, answerLength }` | 보관기간(2차), 자동 분배, 답 길이(`short`·`normal`·`long`·`free`) |
 | `round` | Round \| null | 진행 중(또는 마지막) 👑 라운드 (v4) |
 
 ### Round (v4)
@@ -170,7 +170,7 @@ AI에게 가는 글은 **네 층**입니다.
 | 출력 형식 | 모드별: 분배는 `맡길 일:` + `1. 이름: 할 일` + `내 정리:`(앱이 읽음), 정리는 `## 결론 / ## 참가자별 / ## 다음 할 일 / ## 남은 확인` | `buildUserPrompt()` |
 
 공통 규칙(`WORKSPACE_RULES`)의 핵심:
-- 한국어, 서론 없이 본론. 300~700자.
+- 한국어, 서론 없이 본론. 길이는 방 설정 `answerLength`(짧게·보통·길게·제한 없음, 기본 보통 300~700자), 요청의 `#길게` 같은 꼬리표가 우선. 일 분배는 늘 보통.
 - 자기 역할 범위에서만. 모르면 모른다고, 추측은 추측이라고.
 - 결과물은 그대로 쓸 수 있는 형태로.
 

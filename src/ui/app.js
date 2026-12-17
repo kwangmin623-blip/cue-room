@@ -7,6 +7,8 @@
 
 import {
   AI_LIBRARY,
+  ANSWER_LENGTHS,
+  DEFAULT_ANSWER_LENGTH,
   DEFAULT_SETTINGS,
   MAX_PARTICIPANTS,
   PRESETS,
@@ -1251,6 +1253,8 @@ function closePanels() {
 function toggleRoomMenu() {
   if (ui.menuOpen) return hideRoomMenu();
   const menu = $("#room-menu");
+  const cur = ANSWER_LENGTHS[room()?.settings?.answerLength] || ANSWER_LENGTHS[DEFAULT_ANSWER_LENGTH];
+  $("#menu-length").textContent = `답 길이 · ${cur.label}`;
   const rect = $("#btn-room-menu").getBoundingClientRect();
   menu.hidden = false;
   const width = menu.offsetWidth || 210;
@@ -1269,6 +1273,7 @@ async function handleRoomMenu(action) {
   const r = room();
   if (!r) return;
   if (action === "rename") return renameRoom(r);
+  if (action === "length") return editAnswerLength(r);
   if (action === "export-md") {
     downloadText(`${safeFilename(r.title)}-${dateLabel(new Date().toISOString())}.md`, roomToMarkdown(r));
     return toast("대화를 .md 파일로 내보냈습니다.");
@@ -1314,6 +1319,47 @@ async function handleRoomMenu(action) {
       },
     });
   }
+}
+
+/** 방 메뉴 → 답 길이. 요청 한 번만 바꾸려면 요청에 #길게 같은 꼬리표를 적습니다. */
+function editAnswerLength(r) {
+  const current = ANSWER_LENGTHS[r.settings?.answerLength] ? r.settings.answerLength : DEFAULT_ANSWER_LENGTH;
+  const name = `len-${r.id}`;
+  const options = Object.entries(ANSWER_LENGTHS).map(([key, v]) =>
+    h(
+      "label",
+      { class: "choice" },
+      h("input", { type: "radio", name, value: key, checked: key === current }),
+      h("span", { class: "choice-label", text: v.label }),
+      h("span", { class: "help", text: `${v.hint} · 요청 한 번만: ${v.tag}` })
+    )
+  );
+  openModal({
+    title: "이 방의 답 길이",
+    body: [
+      h("div", { class: "field choice-list", role: "radiogroup", "aria-label": "답 길이" }, ...options),
+      h("p", {
+        class: "notice",
+        text: "요청 한 번만 바꾸려면 요청 끝에 #길게·#짧게·#보통·#제한없음을 적으세요. 예: '@챗GPT 이 목차로 초안 써 줘 #길게'. 일 분배(큐 콜러의 첫 답)는 늘 짧게 둡니다.",
+      }),
+    ],
+    foot: [
+      h("button", { class: "btn btn-ghost", type: "button", onclick: () => closeModal(), text: "취소" }),
+      h("button", {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          const picked = qs(`input[name="${name}"]:checked`)?.value || DEFAULT_ANSWER_LENGTH;
+          r.settings = { ...(r.settings || {}), answerLength: picked };
+          touchRoom(r);
+          renderAll();
+          closeModal();
+          toast(`이 방의 답 길이: ${ANSWER_LENGTHS[picked].label} (${ANSWER_LENGTHS[picked].hint})`);
+        },
+        text: "저장",
+      }),
+    ],
+  });
 }
 
 function renameRoom(r) {

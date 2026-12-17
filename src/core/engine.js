@@ -8,7 +8,7 @@
  * 화면(UI)은 이 파일을 부르기만 하고, 어떤 AI를 어떤 순서로 부를지는 UI가 정합니다.
  */
 
-import { MAX_CONTEXT_CHARS, PROVIDERS, createMessage } from "./models.js";
+import { MAX_CONTEXT_CHARS, PROVIDERS, answerLengthFor, createMessage } from "./models.js";
 import { buildSystemPrompt, buildUserPrompt, buildTranscript, buildCallCard } from "./prompt.js";
 import { BridgeNeeded, ProviderError } from "../providers/http.js";
 import { callAdapter } from "../providers/index.js";
@@ -58,12 +58,14 @@ export function preparePrompts({
   missing = [],
   search = "unknown",
 }) {
-  const system = buildSystemPrompt(participant, room, { search });
+  // 답 길이: 요청의 #길게 같은 꼬리표 > 방 설정. 분배(plan)는 짧은 목록이라 늘리지 않습니다.
+  const length = mode === "plan" ? "normal" : answerLengthFor(room, request);
+  const system = buildSystemPrompt(participant, room, { search, length });
   // excludeIds: [요청]·[큐 콜러의 분배]로 따로 들어가는 메시지는 대화 기록에서 빼 두 번 들어가지 않게 합니다.
   const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS, beforeId, excludeIds });
   const user = buildUserPrompt({ mode, request, transcript, planText, targets, missing });
   // 콜 카드는 다른 AI 앱에 붙여 넣으므로, 그 앱이 검색할 수 있을지 모르는 경우의 규칙으로 만듭니다.
-  const cardSystem = search === "unknown" ? system : buildSystemPrompt(participant, room, { search: "unknown" });
+  const cardSystem = search === "unknown" ? system : buildSystemPrompt(participant, room, { search: "unknown", length });
   const card = buildCallCard({ participant, system: cardSystem, user, mode });
   return { system, user, card };
 }

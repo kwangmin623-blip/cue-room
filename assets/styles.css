@@ -731,3 +731,13 @@ html[data-theme="light"] .btn-primary {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* 방 메뉴 → 답 길이 */
+.choice-list { gap: 6px; }
+.choice {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 8px;
+  padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 10px; cursor: pointer;
+}
+.choice:has(input:checked) { border-color: var(--accent); background: var(--panel-2); }
+.choice .choice-label { font-weight: 600; }
+.choice .help { grid-column: 2; }
