@@ -88,6 +88,7 @@ export function normalizeState(raw) {
   settings.models = Object.assign({}, base.settings.models, raw.settings?.models || {});
   if (!["dark", "light"].includes(settings.theme)) settings.theme = "dark";
   settings.rememberKeys = settings.rememberKeys === true;
+  settings.geminiSearch = settings.geminiSearch === true;
 
   const rooms = Array.isArray(raw.rooms) ? raw.rooms.map(normalizeRoom) : [];
   const currentRoomId = rooms.some((r) => r.id === raw.currentRoomId)

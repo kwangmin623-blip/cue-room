@@ -74,10 +74,10 @@ export const AI_LIBRARY = [
     emoji: "✨",
     provider: "gemini",
     model: "gemini-2.5-flash",
-    blurb: "검색·수치·사실 확인",
+    blurb: "수치·논리·사실 점검",
     rolePrompt:
-      "너는 확인 담당 '제미나이'다. 최신 정보와 수치를 찾아 출처와 함께 짚고, 글에 들어갈 사실을 검증한다. " +
-      "확인하지 못한 것은 '확인 못 함'이라고 분명히 적는다. 검색해서 알게 된 최신 날짜를 함께 밝힌다.",
+      "너는 점검 담당 '제미나이'다. 대화와 주어진 자료 안에서 수치·논리·사실 관계를 점검하고, 글에 들어갈 주장 중 확인이 필요한 것을 골라 짚는다. " +
+      "검색 결과가 함께 오지 않았다면 최신 정보를 아는 것처럼 단정하지 않고 '확인 필요'로 적는다. 출처·날짜·링크를 지어내지 않는다.",
   },
 ];
 
@@ -131,6 +131,8 @@ export const DEFAULT_SETTINGS = {
     anthropic: PROVIDERS.anthropic.defaultModel,
   },
   autoOpenBridge: true,
+  // 켜면 제미나이 API 호출에 구글 검색(Grounding with Google Search)을 붙이고 출처를 답 끝에 남깁니다. 사용료가 따로 들 수 있어 기본은 끔.
+  geminiSearch: false,
   // false면 API 키를 이 탭(sessionStorage)에만 두고, 탭을 닫으면 지웁니다.
   rememberKeys: false,
 };

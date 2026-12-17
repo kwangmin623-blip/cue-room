@@ -19,7 +19,7 @@ export function resolveRoute(participant, settings) {
   const meta = PROVIDERS[providerId] || PROVIDERS.bridge;
   const model = (participant.model || settings?.models?.[providerId] || meta.defaultModel || "").trim();
 
-  if (providerId === "demo") return { mode: "demo", providerId, model: "" };
+  if (providerId === "demo") return { mode: "demo", providerId, model: "", search: "none" };
   if (!meta.needsKey) {
     return {
       mode: "bridge",
@@ -37,7 +37,9 @@ export function resolveRoute(participant, settings) {
       reason: `${meta.label} 키가 없습니다. 설정에서 키를 넣거나 콜 카드로 부를 수 있습니다.`,
     };
   }
-  return { mode: "api", providerId, key, model: model || meta.defaultModel };
+  // 검색 도구는 제미나이 + 설정의 '구글 검색'을 켰을 때만 붙습니다.
+  const search = providerId === "gemini" && settings?.geminiSearch === true ? "grounded" : "none";
+  return { mode: "api", providerId, key, model: model || meta.defaultModel, search };
 }
 
 export function preparePrompts({
@@ -50,12 +52,15 @@ export function preparePrompts({
   beforeId = null,
   excludeIds = [],
   missing = [],
+  search = "unknown",
 }) {
-  const system = buildSystemPrompt(participant, room);
+  const system = buildSystemPrompt(participant, room, { search });
   // excludeIds: [요청]·[큐 콜러의 분배]로 따로 들어가는 메시지는 대화 기록에서 빼 두 번 들어가지 않게 합니다.
   const transcript = buildTranscript(room, { maxChars: MAX_CONTEXT_CHARS, beforeId, excludeIds });
   const user = buildUserPrompt({ mode, request, transcript, planText, targets, missing });
-  const card = buildCallCard({ participant, system, user, mode });
+  // 콜 카드는 다른 AI 앱에 붙여 넣으므로, 그 앱이 검색할 수 있을지 모르는 경우의 규칙으로 만듭니다.
+  const cardSystem = search === "unknown" ? system : buildSystemPrompt(participant, room, { search: "unknown" });
+  const card = buildCallCard({ participant, system: cardSystem, user, mode });
   return { system, user, card };
 }
 
@@ -87,6 +92,7 @@ export async function callAI({
     beforeId,
     excludeIds,
     missing,
+    search: route.search || "unknown",
   });
 
   if (route.mode === "bridge") throw new BridgeNeeded(route.reason, card);
@@ -99,6 +105,7 @@ export async function callAI({
       prompt: user,
       signal,
       participant,
+      search: route.search === "grounded",
     });
     return { text: String(text || "").trim(), via: route.mode === "demo" ? "demo" : "api", provider: route.providerId };
   } catch (err) {
