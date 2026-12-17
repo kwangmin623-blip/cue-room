@@ -12,11 +12,16 @@
  */
 
 import { DEFAULT_SETTINGS, SCHEMA_VERSION, normalizeRoom } from "./models.js";
+import { uid } from "./id.js";
 
 export const STORAGE_KEY = "cue-room:v1";
 export const KEYS_KEY = "cue-room:v1:keys";
 export const IMPORT_BACKUP_KEY = "cue-room:v1:before-import";
 export const RUNNING_KEY = "cue-room:v1:running";
+/** 읽지 못한 저장본의 원본을 덮어쓰기 전에 옮겨 두는 칸 */
+export const BROKEN_KEY = "cue-room:v1:unreadable";
+/** JSON 가져오기 파일 크기 한도 (localStorage가 보통 5MB라 그보다 큰 파일은 저장도 못 합니다) */
+export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 /** 답을 받는 탭이 이 시간 안에 신호를 남겼으면 아직 살아 있다고 봅니다. */
 export const RUNNING_STALE_MS = 15000;
 
@@ -79,18 +84,58 @@ function cleanKeys(keys) {
 
 const hasAnyKey = (keys) => Object.keys(cleanKeys(keys)).length > 0;
 
-export function normalizeState(raw) {
-  const base = emptyState();
-  if (!raw || typeof raw !== "object") return base;
+const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 
-  const settings = Object.assign({}, base.settings, raw.settings || {});
-  settings.keys = Object.assign({}, base.settings.keys, cleanKeys(raw.settings?.keys));
-  settings.models = Object.assign({}, base.settings.models, raw.settings?.models || {});
+/**
+ * schemaVersion 확인. 없으면 v1로 봅니다.
+ * 이 앱보다 새 버전에서 만든 데이터는 읽으면 새 칸이 사라질 수 있어 ok=false.
+ */
+export function checkSchemaVersion(raw) {
+  const v = raw?.schemaVersion;
+  if (v === undefined || v === null) return { ok: true, version: 1 };
+  if (!Number.isInteger(v) || v < 1) return { ok: false, version: null, error: `schemaVersion 값(${JSON.stringify(v)})이 올바르지 않습니다.` };
+  if (v > SCHEMA_VERSION) {
+    return {
+      ok: false,
+      version: v,
+      newer: true,
+      error: `더 새 큐룸(데이터 v${v})에서 만든 것입니다. 이 앱은 v${SCHEMA_VERSION}까지 읽습니다. 새로고침해 최신 앱으로 열어 주세요.`,
+    };
+  }
+  return { ok: true, version: v };
+}
+
+export function normalizeState(raw, { warnings = null } = {}) {
+  const base = emptyState();
+  if (!isObj(raw)) return base;
+
+  const rawSettings = isObj(raw.settings) ? raw.settings : {};
+  const settings = Object.assign({}, base.settings, rawSettings);
+  settings.keys = Object.assign({}, base.settings.keys, cleanKeys(rawSettings.keys));
+  const models = {};
+  for (const [id, v] of Object.entries(isObj(rawSettings.models) ? rawSettings.models : {})) {
+    if (typeof v === "string" && v.trim()) models[id] = v.trim();
+  }
+  settings.models = Object.assign({}, base.settings.models, models);
   if (!["dark", "light"].includes(settings.theme)) settings.theme = "dark";
+  settings.humanName = typeof settings.humanName === "string" && settings.humanName.trim() ? settings.humanName.trim() : base.settings.humanName;
+  settings.autoOpenBridge = settings.autoOpenBridge !== false;
   settings.rememberKeys = settings.rememberKeys === true;
   settings.geminiSearch = settings.geminiSearch === true;
 
-  const rooms = Array.isArray(raw.rooms) ? raw.rooms.map(normalizeRoom) : [];
+  const rawRooms = Array.isArray(raw.rooms) ? raw.rooms : [];
+  const bad = rawRooms.filter((r) => !isObj(r)).length;
+  if (bad) warnings?.push(`읽을 수 없는 방 ${bad}개를 뺐습니다.`);
+  const rooms = rawRooms.filter(isObj).map((r) => normalizeRoom(r, { warnings }));
+  const seen = new Set();
+  for (const r of rooms) {
+    if (seen.has(r.id)) {
+      warnings?.push(`'${r.title}': 다른 방과 id가 겹쳐 새로 매겼습니다.`);
+      r.id = uid("room");
+      for (const m of r.messages) m.roomId = r.id;
+    }
+    seen.add(r.id);
+  }
   const currentRoomId = rooms.some((r) => r.id === raw.currentRoomId)
     ? raw.currentRoomId
     : rooms[0]?.id || null;
@@ -211,6 +256,38 @@ export function otherTabRunning(storage, now = Date.now()) {
   }
 }
 
+/**
+ * JSON 가져오기 파일을 검사해 읽습니다.
+ * @returns {{ok:true, state, warnings:string[]} | {ok:false, error:string}}
+ */
+export function parseImport(text, { maxBytes = MAX_IMPORT_BYTES } = {}) {
+  const src = String(text ?? "");
+  const bytes = typeof TextEncoder === "function" ? new TextEncoder().encode(src).length : src.length * 3;
+  if (bytes > maxBytes) {
+    return { ok: false, error: `파일이 너무 큽니다(${(bytes / 1048576).toFixed(1)}MB). ${(maxBytes / 1048576).toFixed(0)}MB까지 가져올 수 있습니다.` };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(src);
+  } catch {
+    return { ok: false, error: "JSON 형식이 아닙니다. 큐룸에서 내보낸 .json 파일인지 확인해 주세요." };
+  }
+  if (!isObj(raw) || !Array.isArray(raw.rooms)) {
+    return { ok: false, error: "큐룸 백업 파일이 아닙니다(rooms 목록이 없음)." };
+  }
+  const ver = checkSchemaVersion(raw);
+  if (!ver.ok) return { ok: false, error: ver.error };
+  const warnings = [];
+  let state;
+  try {
+    state = normalizeState(raw, { warnings });
+  } catch (err) {
+    return { ok: false, error: `파일을 읽다 멈췄습니다: ${err?.message || err}` };
+  }
+  if (!state.rooms.length) return { ok: false, error: "불러올 방이 없습니다." };
+  return { ok: true, state, warnings, version: ver.version };
+}
+
 export function createLocalRepository(storage = getStorage(), session = getSessionStorage()) {
   const readKeys = (store) => {
     try {
@@ -225,17 +302,48 @@ export function createLocalRepository(storage = getStorage(), session = getSessi
     storage,
     /** v1 저장본에서 키를 옮겨 왔으면 true (화면에서 한 번 알려 줍니다) */
     migratedKeys: false,
+    /** 저장본을 읽지 못했으면 { reason, kept } — kept=false면 원본을 옮기지 못해 저장을 막았습니다 */
+    unreadable: null,
+    /** 원본을 지키려고 이번 실행에서는 저장하지 않음 */
+    saveBlocked: false,
+    /** 옮기지 못한 원본(내려받기용, 메모리에만) */
+    unreadableText: null,
 
     load() {
       let raw = null;
+      let text = null;
+      let problem = null;
       try {
-        const text = storage.getItem(STORAGE_KEY);
-        raw = text ? JSON.parse(text) : null;
-      } catch (err) {
-        console.warn("[cue-room] 저장된 데이터를 읽지 못했습니다.", err);
-        raw = null;
+        text = storage.getItem(STORAGE_KEY);
+      } catch {
+        text = null;
       }
-      const state = raw ? normalizeState(raw) : emptyState();
+      if (text) {
+        try {
+          raw = JSON.parse(text);
+          if (!isObj(raw)) problem = "저장본이 객체가 아닙니다.";
+          else {
+            const ver = checkSchemaVersion(raw);
+            if (!ver.ok) problem = ver.error;
+          }
+        } catch (err) {
+          problem = "저장본이 JSON 형식이 아닙니다.";
+        }
+      }
+      let state;
+      try {
+        state = raw && isObj(raw) ? normalizeState(raw) : emptyState();
+      } catch (err) {
+        problem = problem || `저장본을 보정하다 멈췄습니다: ${err?.message || err}`;
+        state = emptyState();
+      }
+      repo.lastLoadOk = !problem;
+      // 읽지 못한(또는 새 버전에서 만든) 저장본은 덮어쓰기 전에 원본을 따로 옮겨 둡니다.
+      if (problem) {
+        console.warn("[cue-room] 저장된 데이터를 읽지 못했습니다:", problem);
+        repo.keepUnreadable(text, problem);
+        if (!isObj(raw) || problem.startsWith("저장본을 보정")) state = emptyState();
+      }
 
       // v1 저장본은 키를 본문(settings.keys)에 넣어 두었습니다.
       // 계속 동작하도록 '이 기기에 기억하기'를 켠 상태로 별도 칸에 옮깁니다(다음 저장 때 본문에서는 빠짐).
@@ -254,6 +362,7 @@ export function createLocalRepository(storage = getStorage(), session = getSessi
     },
 
     save(state) {
+      if (repo.saveBlocked) return false;
       try {
         storage.setItem(STORAGE_KEY, JSON.stringify(serializeState(state)));
         const keys = cleanKeys(state.settings?.keys);
@@ -269,6 +378,41 @@ export function createLocalRepository(storage = getStorage(), session = getSessi
       } catch (err) {
         console.warn("[cue-room] 저장에 실패했습니다.", err);
         return false;
+      }
+    },
+
+    /** 읽지 못한 원본을 BROKEN_KEY로 옮깁니다. 못 옮기면 원본을 지키려고 이번 실행의 저장을 막습니다. */
+    keepUnreadable(text, reason) {
+      try {
+        storage.setItem(BROKEN_KEY, JSON.stringify({ savedAt: new Date().toISOString(), reason, text }));
+        repo.unreadable = { reason, kept: true };
+      } catch (err) {
+        console.warn("[cue-room] 읽지 못한 원본을 옮기지 못해 저장을 멈춥니다.", err);
+        repo.unreadable = { reason, kept: false };
+        repo.saveBlocked = true;
+        repo.unreadableText = text;
+      }
+    },
+    /** 옮겨 둔 원본 { savedAt, reason, text } 또는 null */
+    readUnreadable() {
+      if (repo.unreadableText) return { savedAt: null, reason: repo.unreadable?.reason || "", text: repo.unreadableText };
+      try {
+        const raw = JSON.parse(storage.getItem(BROKEN_KEY) || "null");
+        return raw && typeof raw.text === "string" ? raw : null;
+      } catch {
+        return null;
+      }
+    },
+    clearUnreadable() {
+      try {
+        storage.removeItem(BROKEN_KEY);
+      } catch {
+        /* 무시 */
+      }
+      repo.unreadableText = null;
+      if (repo.saveBlocked) {
+        repo.saveBlocked = false;
+        repo.unreadable = null;
       }
     },
 
@@ -307,6 +451,7 @@ export function createLocalRepository(storage = getStorage(), session = getSessi
         [storage, STORAGE_KEY],
         [storage, KEYS_KEY],
         [storage, IMPORT_BACKUP_KEY],
+        [storage, BROKEN_KEY],
         [session, KEYS_KEY],
       ]) {
         try {

@@ -25,12 +25,13 @@ import {
 import {
   KEYS_KEY,
   RUNNING_KEY,
+  MAX_IMPORT_BYTES,
   STORAGE_KEY,
   createLocalRepository,
   emptyState,
   mergeStates,
-  normalizeState,
   otherTabRunning,
+  parseImport,
   serializeState,
 } from "../core/repository.js";
 import { parseMentions, reservedNameReason, stripMentions } from "../core/mentions.js";
@@ -90,7 +91,9 @@ function save() {
   if (ok !== !ui.saveFailed) {
     ui.saveFailed = !ok;
     renderMe();
-    if (!ok) {
+    if (!ok && repo.saveBlocked) {
+      toast("읽지 못한 원본을 지키려고 저장을 멈췄습니다. 설정 → 데이터에서 원본을 내려받은 뒤 '원본 지우기'를 누르면 다시 저장합니다.", 9000);
+    } else if (!ok) {
       toast("저장하지 못했습니다(저장 공간 부족 등). 새로고침하면 최근 대화가 사라질 수 있으니 .md나 JSON으로 내보내 두세요.", 8000);
     } else {
       toast("다시 저장되고 있습니다.");
@@ -125,6 +128,8 @@ function touchSettings() {
 function mergeFromOtherTab() {
   ui.externalPending = false;
   const theirs = repo.load();
+  // 다른 탭이 남긴 저장본을 읽지 못했으면(원본은 repo가 따로 옮겨 둠) 이 탭의 상태를 그대로 둡니다.
+  if (repo.lastLoadOk === false) return;
   // 답을 받는 중인 방은 실행기가 붙잡고 있으므로 항상 이 탭의 객체를 유지합니다.
   const dirty = new Set(ui.dirtyRoomIds);
   if (ui.runningRoomId) dirty.add(ui.runningRoomId);
@@ -215,6 +220,13 @@ function boot() {
   renderAll();
   if (repo.kind === "memory") {
     toast("이 브라우저는 저장이 막혀 있어 새로고침하면 대화가 사라집니다.");
+  } else if (repo.unreadable) {
+    toast(
+      repo.unreadable.kept
+        ? `저장된 데이터를 읽지 못해(${repo.unreadable.reason}) 원본을 따로 남겼습니다. 설정 → 데이터에서 내려받을 수 있습니다.`
+        : `저장된 데이터를 읽지 못했고(${repo.unreadable.reason}) 원본을 옮길 공간도 없어, 원본을 지키려고 저장을 멈췄습니다. 설정 → 데이터에서 내려받아 주세요.`,
+      10000
+    );
   } else if (repo.migratedKeys) {
     // 옛 저장본의 키를 새 칸으로 옮기며 본문에서는 뺍니다.
     ui.settingsDirty = true;
@@ -1990,6 +2002,7 @@ function openSettings() {
         })
       ),
       undoImport ? h("div", { class: "row" }, undoImport) : null,
+      unreadableRow(),
       h("p", {
         class: "help",
         text: "큐룸 1차 프로토타입 · 저장 위치: 이 브라우저 localStorage (cue-room:v1) · 키: 이 탭(sessionStorage) 또는 '기억하기'를 켜면 localStorage",
@@ -2046,14 +2059,27 @@ function openSettings() {
     const file = importInput.files?.[0];
     importInput.value = "";
     if (!file) return;
-    let next;
-    try {
-      next = normalizeState(JSON.parse(await file.text()));
-      if (!next.rooms.length) throw new Error("방이 없습니다.");
-    } catch (err) {
-      toast(`불러오지 못했습니다: ${err.message}`);
+    // 크기부터 봅니다(큰 파일을 통째로 읽지 않게).
+    if (file.size > MAX_IMPORT_BYTES) {
+      toast(`파일이 너무 큽니다(${(file.size / 1048576).toFixed(1)}MB). ${MAX_IMPORT_BYTES / 1048576}MB까지 가져올 수 있습니다.`, 6000);
       return;
     }
+    let parsed;
+    try {
+      parsed = parseImport(await file.text());
+    } catch (err) {
+      parsed = { ok: false, error: err?.message || String(err) };
+    }
+    if (!parsed.ok) {
+      toast(`불러오지 못했습니다: ${parsed.error}`, 7000);
+      return;
+    }
+    const next = parsed.state;
+    const fixes = parsed.warnings.length
+      ? ` 파일에서 고친 것 ${parsed.warnings.length}가지: ${parsed.warnings.slice(0, 4).join(" / ")}${
+          parsed.warnings.length > 4 ? " …" : ""
+        }`
+      : "";
     const fileKeys = Object.keys(next.settings.keys).filter((id) => next.settings.keys[id]);
     const msgCount = next.rooms.reduce((n, r) => n + r.messages.length, 0);
     confirmDialog({
@@ -2063,7 +2089,8 @@ function openSettings() {
         "바꾸기 직전 상태는 이 브라우저에 남겨 두고, 설정 → '가져오기 전으로 되돌리기'로 돌아갈 수 있습니다. " +
         (fileKeys.length
           ? "파일에 든 API 키는 지금 키가 없는 칸에만 넣습니다."
-          : "API 키는 지금 것을 그대로 둡니다."),
+          : "API 키는 지금 것을 그대로 둡니다.") +
+        fixes,
       confirmText: "덮어쓰기",
       danger: true,
       onConfirm: () => {
@@ -2088,6 +2115,51 @@ function openSettings() {
       },
     });
   });
+}
+
+/** 설정 → 데이터: 읽지 못해 따로 남긴 원본이 있으면 내려받기·지우기 */
+function unreadableRow() {
+  const kept = repo.readUnreadable();
+  if (!kept) return null;
+  return h(
+    "div",
+    { class: "field" },
+    h("p", {
+      class: "notice",
+      text: `읽지 못한 저장본 원본이 남아 있습니다${kept.reason ? ` (${kept.reason})` : ""}. 내려받아 두면 나중에 고쳐 가져올 수 있습니다.`,
+    }),
+    h(
+      "div",
+      { class: "row" },
+      h("button", {
+        class: "btn btn-outline btn-sm",
+        type: "button",
+        text: "읽지 못한 원본 내려받기",
+        onclick: () => {
+          downloadText(`cue-room-unreadable-${Date.now()}.json`, kept.text || "", "application/json");
+        },
+      }),
+      h("button", {
+        class: "btn btn-ghost btn-sm",
+        type: "button",
+        text: "원본 지우기",
+        onclick: () =>
+          confirmDialog({
+            title: "읽지 못한 원본을 지울까요?",
+            message: "내려받지 않았다면 되찾을 수 없습니다.",
+            confirmText: "지우기",
+            danger: true,
+            onConfirm: () => {
+              const wasBlocked = repo.saveBlocked;
+              repo.clearUnreadable();
+              closeModal();
+              if (wasBlocked) save();
+              toast(wasBlocked ? "원본을 지우고 다시 저장합니다." : "원본을 지웠습니다.");
+            },
+          }),
+      })
+    )
+  );
 }
 
 /* ── 콜 카드(복붙 브리지) ───────────────────────────── */

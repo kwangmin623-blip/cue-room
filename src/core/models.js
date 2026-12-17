@@ -283,26 +283,52 @@ export function createRoom({ title, emoji = null, presetKey = null, humanName = 
   return room;
 }
 
+/* ── 저장본 보정 ─────────────────────────────────────
+ * 저장본·가져온 JSON은 사람이 고쳤거나 깨졌을 수 있습니다. 어떤 값이 와도 앱이 멈추지 않게,
+ * 객체가 아닌 항목은 버리고, 글자여야 할 칸은 글자로, 정해진 값만 받는 칸은 기본값으로 돌립니다.
+ * warnings 배열을 넘기면 고친 내용을 사람이 읽을 말로 모읍니다(가져오기 확인 창에 보여 줌).
+ */
+export const MESSAGE_STATUSES = ["sent", "pending", "bridge", "error"];
+export const MESSAGE_MODES = ["answer", "plan", "summary"];
+
+const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const str = (v, fallback = "") => (typeof v === "string" ? v : typeof v === "number" ? String(v) : fallback);
+const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+const isoOr = (v, fallback) => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v : fallback);
+
 /** 저장본을 현재 스키마에 맞춰 보정합니다. */
-export function normalizeRoom(room) {
+export function normalizeRoom(room, { warnings = null } = {}) {
+  const src = isObj(room) ? room : {};
+  const title = str(src.title).trim() || "이름 없는 방";
+  const warn = (text) => warnings?.push(`'${title}': ${text}`);
+  const created = isoOr(src.createdAt, nowIso());
+
+  const rawParts = Array.isArray(src.participants) ? src.participants : [];
+  const rawMsgs = Array.isArray(src.messages) ? src.messages : [];
+  const badParts = rawParts.filter((p) => !isObj(p)).length;
+  const badMsgs = rawMsgs.filter((m) => !isObj(m)).length;
+  if (badParts) warn(`읽을 수 없는 참가자 ${badParts}개를 뺐습니다.`);
+  if (badMsgs) warn(`읽을 수 없는 메시지 ${badMsgs}개를 뺐습니다.`);
+
   const out = {
-    id: room.id || uid("room"),
-    title: room.title || "이름 없는 방",
-    emoji: room.emoji || "🎛️",
-    presetKey: room.presetKey || null,
-    createdAt: room.createdAt || nowIso(),
-    updatedAt: room.updatedAt || room.createdAt || nowIso(),
-    participants: Array.isArray(room.participants) ? room.participants.map(normalizeParticipant) : [],
-    messages: Array.isArray(room.messages) ? room.messages.map(normalizeMessage) : [],
-    settings: Object.assign({ retentionDays: null, autoLead: true }, room.settings || {}),
+    id: str(src.id).trim() || uid("room"),
+    title,
+    emoji: str(src.emoji).trim() || "🎛️",
+    presetKey: PRESETS.some((x) => x.key === src.presetKey) ? src.presetKey : null,
+    createdAt: created,
+    updatedAt: isoOr(src.updatedAt, created),
+    participants: fixParticipants(rawParts.filter(isObj).map((p) => normalizeParticipant(p, { warn })), warn),
+    messages: dedupeIds(rawMsgs.filter(isObj).map(normalizeMessage), "m", () => warn("겹치는 메시지 id를 새로 매겼습니다.")),
+    settings: Object.assign({ retentionDays: null, autoLead: true }, isObj(src.settings) ? src.settings : {}),
   };
   if (!out.participants.some((p) => p.kind === "human")) {
     out.participants.unshift(createHuman("나"));
   }
+  for (const m of out.messages) if (!m.roomId) m.roomId = out.id;
   // v4: 라운드 상태를 room.round에 둡니다. 옛 저장본의 '분배 대기'는 라운드로 옮깁니다.
-  out.round = normalizeRound(room.round);
-  if (!out.round && Array.isArray(room.messages)) {
-    const legacy = room.messages.map((m, i) => ({ ...out.messages[i], roundStatus: m?.roundStatus }));
+  out.round = normalizeRound(src.round);
+  if (!out.round) {
+    const legacy = out.messages.map((m, i) => ({ ...m, roundStatus: rawMsgs.filter(isObj)[i]?.roundStatus }));
     const round = migrateLegacyRound({ messages: legacy });
     if (round) {
       const planId = legacy.find((m) => m.roundId === round.id)?.id;
@@ -314,49 +340,117 @@ export function normalizeRoom(room) {
   return out;
 }
 
-export function normalizeParticipant(p) {
+/** 같은 id가 여러 번 나오면 뒤엣것에 새 id를 줍니다. */
+function dedupeIds(list, prefix, onDup) {
+  const seen = new Set();
+  let dup = false;
+  for (const item of list) {
+    if (seen.has(item.id)) {
+      item.id = uid(prefix);
+      dup = true;
+    }
+    seen.add(item.id);
+  }
+  if (dup) onDup?.();
+  return list;
+}
+
+/** 방 단위 규칙: 12명 제한 · id·이름 겹침 · 👑 큐 콜러는 한 명 */
+function fixParticipants(list, warn) {
+  let out = dedupeIds(list, "p", () => warn("겹치는 참가자 id를 새로 매겼습니다."));
+  if (out.length > MAX_PARTICIPANTS) {
+    // 사람은 남기고, 넘치는 AI를 뒤에서부터 뺍니다.
+    const keep = [];
+    let slots = MAX_PARTICIPANTS - out.filter((p) => p.kind === "human").length;
+    for (const p of out) {
+      if (p.kind === "human") keep.push(p);
+      else if (slots > 0) {
+        keep.push(p);
+        slots -= 1;
+      }
+    }
+    warn(`참가자가 ${MAX_PARTICIPANTS}명을 넘어 앞의 ${keep.length}명만 남겼습니다.`);
+    out = keep.slice(0, MAX_PARTICIPANTS);
+  }
+  const names = new Set();
+  for (const p of out) {
+    let name = p.name;
+    for (let n = 2; names.has(name.toLowerCase()); n += 1) name = `${p.name} ${n}`;
+    if (name !== p.name) {
+      warn(`이름이 겹쳐 '${p.name}'을(를) '${name}'(으)로 바꿨습니다.`);
+      p.name = name;
+    }
+    names.add(name.toLowerCase());
+  }
+  const leads = out.filter((p) => p.isLead);
+  if (leads.length > 1) {
+    const keep = leads.find((p) => p.enabled) || leads[0];
+    for (const p of leads) if (p !== keep) p.isLead = false;
+    warn(`👑 큐 콜러가 ${leads.length}명이라 '${keep.name}' 한 명만 남겼습니다.`);
+  }
+  return out;
+}
+
+export function normalizeParticipant(p, { warn = null } = {}) {
+  const src = isObj(p) ? p : {};
+  const kind = src.kind === "human" ? "human" : "ai";
+  const name = str(src.name).replace(/\s+/g, " ").trim().slice(0, 40) || "이름 없음";
+  let provider = str(src.provider) || "bridge";
+  if (!PROVIDERS[provider]) {
+    warn?.(`'${name}'의 연결 방식 '${provider}'을(를) 몰라 복붙 브리지로 바꿨습니다.`);
+    provider = "bridge";
+  }
+  const key = str(src.libraryKey) || null;
   return {
-    id: p.id || uid(p.kind === "human" ? "p" : "ai"),
-    kind: p.kind === "human" ? "human" : "ai",
-    name: p.name || "이름 없음",
-    emoji: p.emoji || (p.kind === "human" ? "나" : "🤖"),
-    rolePrompt: p.rolePrompt || "",
-    provider: p.provider || "bridge",
-    model: p.model || "",
-    isLead: Boolean(p.isLead) && p.kind !== "human",
-    enabled: p.enabled !== false,
+    id: str(src.id).trim() || uid(kind === "human" ? "p" : "ai"),
+    kind,
+    name,
+    emoji: str(src.emoji).trim() || (kind === "human" ? name.slice(0, 1) || "나" : "🤖"),
+    rolePrompt: str(src.rolePrompt),
+    provider,
+    model: str(src.model).trim(),
+    isLead: src.isLead === true && kind !== "human",
+    enabled: src.enabled !== false,
     // v5: 피크리의 기본 목록 키를 'pickle'에서 'pikri'로 바꿨습니다(@pikri 별칭). 옛 저장본도 같은 AI로 이어지게 옮깁니다.
-    libraryKey: LEGACY_LIBRARY_KEYS[p.libraryKey] || p.libraryKey || null,
-    createdAt: p.createdAt || nowIso(),
+    libraryKey: LEGACY_LIBRARY_KEYS[key] || key,
+    createdAt: isoOr(src.createdAt, nowIso()),
   };
 }
 
 export function normalizeMessage(m) {
+  const src = isObj(m) ? m : {};
+  const text = str(src.text);
+  // 모르는 상태값: 글이 있으면 받은 답으로, 없으면 다시 시도할 수 있는 오류로 둡니다.
+  const status = MESSAGE_STATUSES.includes(src.status)
+    ? src.status
+    : src.status === undefined || text
+    ? "sent"
+    : "error";
   return {
-    id: m.id || uid("m"),
-    roomId: m.roomId || null,
-    authorId: m.authorId || null,
-    authorName: m.authorName || "안내",
-    authorEmoji: m.authorEmoji || "🎛️",
-    kind: ["text", "ai", "system"].includes(m.kind) ? m.kind : "text",
-    text: m.text || "",
-    mentions: Array.isArray(m.mentions) ? m.mentions : [],
-    status: m.status || "sent",
-    role: m.role || null,
-    provider: m.provider || null,
-    via: m.via || null,
-    error: m.error || null,
-    card: m.card || null,
-    request: m.request || "",
-    mode: m.mode || "answer",
-    planText: m.planText || "",
-    targets: Array.isArray(m.targets) ? m.targets : [],
+    id: str(src.id).trim() || uid("m"),
+    roomId: str(src.roomId) || null,
+    authorId: str(src.authorId) || null,
+    authorName: str(src.authorName).trim() || "안내",
+    authorEmoji: str(src.authorEmoji) || "🎛️",
+    kind: ["text", "ai", "system"].includes(src.kind) ? src.kind : "text",
+    text,
+    mentions: strList(src.mentions),
+    status,
+    role: ["plan", "summary"].includes(src.role) ? src.role : null,
+    provider: str(src.provider) || null,
+    via: ["api", "bridge", "demo"].includes(src.via) ? src.via : null,
+    error: str(src.error) || (status === "error" ? "저장본에서 읽은 메시지입니다. 다시 시도해 주세요." : null),
+    card: str(src.card) || null,
+    request: str(src.request),
+    mode: MESSAGE_MODES.includes(src.mode) ? src.mode : "answer",
+    planText: str(src.planText),
+    targets: strList(src.targets),
     // v1 저장본: 카드 글이 있었거나 브리지 대기였으면 콜 카드로 받을 수 있는 메시지
-    canBridge: typeof m.canBridge === "boolean" ? m.canBridge : Boolean(m.card) || m.status === "bridge",
-    contextExcludeIds: Array.isArray(m.contextExcludeIds) ? m.contextExcludeIds.filter((x) => typeof x === "string") : [],
-    roundId: typeof m.roundId === "string" ? m.roundId : null,
-    missing: Array.isArray(m.missing) ? m.missing.filter((x) => typeof x === "string") : [],
-    createdAt: m.createdAt || nowIso(),
+    canBridge: typeof src.canBridge === "boolean" ? src.canBridge : Boolean(src.card) || status === "bridge",
+    contextExcludeIds: strList(src.contextExcludeIds),
+    roundId: typeof src.roundId === "string" ? src.roundId : null,
+    missing: strList(src.missing),
+    createdAt: isoOr(src.createdAt, nowIso()),
   };
 }
 
