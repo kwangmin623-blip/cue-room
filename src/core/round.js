@@ -191,6 +191,24 @@ export function nextRoundAction(room, round) {
   return { type: "wait", phase: "summary", messages: [summary] };
 }
 
+/**
+ * 콜 카드 창에서 요청을 고쳐 답을 올렸을 때: 고친 요청을 메시지에 남기고,
+ * 진행 중인 라운드의 일 분배였으면 라운드 요청도 바꿔 다음 AI들·정리에 고친 요청이 가게 합니다.
+ * @returns {boolean} 라운드 요청을 바꿨으면 true
+ */
+export function applyEditedRequest(room, message, request) {
+  const next = String(request || "").trim();
+  if (!message || !next || next === message.request) return false;
+  message.request = next;
+  const round = room?.round;
+  if (isActiveRound(round) && message.roundId === round.id && message.mode === "plan") {
+    round.request = next;
+    touchRound(round);
+    return true;
+  }
+  return false;
+}
+
 /** '이 답 없이' — 기다리던 AI의 답을 빼고 진행합니다. */
 export function skipRoundStep(round, participantId) {
   if (!round || !participantId) return false;

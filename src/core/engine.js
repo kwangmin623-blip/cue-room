@@ -123,14 +123,16 @@ export async function callAI({
  * 카드 글은 저장하지 않으므로(용량), 그 메시지를 만들 때 쓴 요청·모드·분배와
  * 그 메시지 앞까지의 대화로 같은 카드를 재현합니다. 요청 정보가 없는 옛 메시지는 저장된 카드를 씁니다.
  */
-export function cardForMessage(room, message, participant) {
+export function cardForMessage(room, message, participant, { request = null } = {}) {
   if (!message) return "";
-  if (!message.request && message.card) return message.card;
+  if (request === null && !message.request && message.card) return message.card;
   if (!participant) return message.card || "";
+  // request: 콜 카드 창에서 요청을 고쳐 '프롬프트 다시 만들기'를 누를 때. 나머지(대화 제외·분배·빠진 답)는 처음 카드와 같게.
+  const req = request !== null ? request : message.request;
   return preparePrompts({
     room,
     participant,
-    request: message.request || "(요청 없음)",
+    request: String(req || "").trim() || "(요청 없음)",
     mode: message.mode || "answer",
     planText: message.planText || "",
     targets: message.targets || [],

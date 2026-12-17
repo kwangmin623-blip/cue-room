@@ -35,6 +35,7 @@ import {
 } from "../core/repository.js";
 import { parseMentions, reservedNameReason, stripMentions } from "../core/mentions.js";
 import {
+  applyEditedRequest,
   createRound,
   driveRound as driveRoundSteps,
   isActiveRound,
@@ -2112,17 +2113,12 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
 
   const rebuild = () => {
     const req = requestInput.value.trim() || "(요청 없음)";
-    const prepared = preparePrompts({
-      room: r,
-      participant: p,
-      request: req,
-      mode: state0.mode,
-      planText: msg?.planText || "",
-      targets: msg?.targets || [],
-      beforeId: msg?.id || null,
-    });
-    state0.prompt = prepared.card;
-    promptArea.value = prepared.card;
+    // 저장된 메시지의 카드면 처음 카드와 같은 재료(대화 제외·분배·빠진 답)로 요청만 바꿔 다시 만듭니다.
+    const card = msg
+      ? cardForMessage(r, msg, p, { request: req })
+      : preparePrompts({ room: r, participant: p, request: req, mode: state0.mode }).card;
+    state0.prompt = card;
+    promptArea.value = card;
   };
 
   if (msg) {
@@ -2175,6 +2171,10 @@ function openBridge({ participantId, msgId = null, request = "", mode = "answer"
           if (!answer) return toast("답변을 붙여 넣어 주세요.");
           const continueRound = Boolean(msg?.roundId) && isActiveRound(r.round) && r.round.id === msg.roundId;
           if (msg) {
+            // 요청을 고쳐 받았으면 메시지에 남기고, 라운드의 일 분배였으면 라운드 요청도 바꿉니다.
+            if (applyEditedRequest(r, msg, requestInput.value)) {
+              toast("고친 요청으로 라운드를 이어 갑니다.");
+            }
             Object.assign(msg, { text: answer, status: "sent", via: "bridge", error: null, card: null });
           } else {
             r.messages.push(
