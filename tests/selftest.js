@@ -29,9 +29,12 @@ import {
   createLocalRepository,
   emptyState,
   memoryStorage,
+  BROKEN_KEY,
+  MAX_IMPORT_BYTES,
   mergeRound,
   mergeStates,
   normalizeState,
+  parseImport,
   otherTabRunning,
   serializeState,
 } from "../src/core/repository.js";
@@ -1217,6 +1220,140 @@ export async function runSelftest() {
     assert.equal(r.round.request, "블로그 주제");
     assert.equal(applyEditedRequest(r, ans, "   "), false, "빈 요청은 무시");
     assert.equal(ans.request, "챗GPT만 다르게");
+  });
+
+
+  /* ── 18. 깨진 JSON·저장 데이터 ─────────────────── */
+  describe("18. 깨진 JSON과 저장 데이터 막기");
+
+  await test("깨진 JSON·큐룸 파일이 아닌 것·너무 큰 파일·새 버전 파일은 가져오지 않는다", () => {
+    assert.match(parseImport("{깨진").error, /JSON 형식이 아닙니다/);
+    assert.match(parseImport("[1,2]").error, /백업 파일이 아닙니다/);
+    assert.match(parseImport(JSON.stringify({ hello: 1 })).error, /rooms/);
+    assert.match(parseImport(JSON.stringify({ rooms: [] })).error, /방이 없습니다/);
+    assert.match(parseImport(JSON.stringify({ schemaVersion: 999, rooms: [{}] })).error, /더 새 큐룸/);
+    assert.match(parseImport(JSON.stringify({ schemaVersion: "v2", rooms: [{}] })).error, /schemaVersion/);
+    const big = JSON.stringify({ rooms: [{ title: "x".repeat(200) }] });
+    assert.match(parseImport(big, { maxBytes: 100 }).error, /너무 큽니다/);
+    assert.ok(MAX_IMPORT_BYTES >= 1024 * 1024);
+    assert.ok(parseImport(JSON.stringify({ rooms: [{ title: "옛 v1 파일" }] })).ok, "schemaVersion 없는 옛 파일은 v1로 읽음");
+  });
+
+  await test("빈 항목·잘못된 형식이 섞여도 멈추지 않고, 12명·이름 겹침·큐 콜러 한 명·연결 방식·상태를 고친다", () => {
+    const manyAis = Array.from({ length: 14 }, (_, i) => ({ id: `ai_${i}`, kind: "ai", name: `봇${i}`, provider: "bridge" }));
+    const raw = {
+      schemaVersion: 2,
+      rooms: [
+        null,
+        3,
+        "방",
+        {
+          id: "room_a",
+          title: 42,
+          participants: [
+            null,
+            "사람",
+            { id: "p_me", kind: "human", name: "나" },
+            { id: "ai_x", kind: "ai", name: "클로드", provider: "이상한연결", isLead: true },
+            { id: "ai_y", kind: "ai", name: "클로드", provider: "openai", isLead: true },
+            { id: "ai_x", kind: "ai", name: "  ", provider: "gemini" },
+            ...manyAis,
+          ],
+          messages: [
+            null,
+            [],
+            { id: "m1", text: 123, status: "이상함" },
+            { id: "m1", text: "", status: "이상함", mode: "몰라", kind: "ai" },
+            { id: "m3", text: "ok", createdAt: "날짜 아님", mentions: "x", targets: [1, "클로드"] },
+          ],
+          round: "깨진 라운드",
+          settings: "x",
+        },
+        { id: "room_a", title: "같은 id 방", participants: [], messages: [] },
+      ],
+      settings: { theme: "pink", models: { gemini: 5, openai: " gpt-x " }, humanName: 7 },
+    };
+    const parsed = parseImport(JSON.stringify(raw));
+    assert.ok(parsed.ok, parsed.error);
+    const { state, warnings } = parsed;
+    assert.equal(state.rooms.length, 2);
+    assert.notEqual(state.rooms[0].id, state.rooms[1].id, "방 id 겹침 해결");
+    const r = state.rooms[0];
+    assert.equal(r.title, "42");
+    assert.ok(r.participants.length <= MAX_PARTICIPANTS, "12명 제한");
+    const names = r.participants.map((p) => p.name.toLowerCase());
+    assert.equal(new Set(names).size, names.length, "이름 겹침 없음");
+    assert.equal(new Set(r.participants.map((p) => p.id)).size, r.participants.length, "참가자 id 겹침 없음");
+    assert.equal(r.participants.filter((p) => p.isLead).length, 1, "큐 콜러 한 명");
+    assert.ok(r.participants.every((p) => ["bridge", "gemini", "openai", "anthropic", "demo"].includes(p.provider)));
+    assert.equal(r.participants.find((p) => p.id === "ai_x").provider, "bridge");
+    assert.equal(r.messages.length, 3);
+    assert.equal(new Set(r.messages.map((m) => m.id)).size, 3, "메시지 id 겹침 없음");
+    assert.equal(r.messages[0].text, "123");
+    assert.equal(r.messages[0].status, "sent", "글이 있는 모르는 상태 → 받은 답");
+    assert.equal(r.messages[1].status, "error", "글이 없는 모르는 상태 → 다시 시도할 오류");
+    assert.equal(r.messages[1].mode, "answer");
+    assert.ok(!Number.isNaN(Date.parse(r.messages[2].createdAt)));
+    assert.deepEqual(r.messages[2].targets, ["클로드"]);
+    assert.equal(r.round, null);
+    assert.equal(state.settings.theme, "dark");
+    assert.equal(state.settings.models.openai, "gpt-x");
+    assert.equal(state.settings.humanName, "나");
+    const all = warnings.join("\n");
+    for (const re of [/읽을 수 없는 방 3개/, /12명을 넘어/, /이름이 겹쳐/, /큐 콜러가 2명/, /연결 방식 '이상한연결'/, /읽을 수 없는 메시지 2개/]) {
+      assert.match(all, re);
+    }
+    // 고친 상태로 화면에 필요한 계산이 멈추지 않는다
+    assert.ok(roomToMarkdown(r).length > 0);
+    buildTranscript(r);
+  });
+
+  await test("저장본이 깨져 있으면 덮어쓰기 전에 원본을 따로 남기고 알린다", () => {
+    const store = memoryStorage();
+    const session = memoryStorage();
+    store.setItem(STORAGE_KEY, "{깨진 저장본");
+    const repo = createLocalRepository(store, session);
+    const st = repo.load();
+    assert.equal(st.rooms.length, 0);
+    assert.ok(repo.unreadable?.kept, "원본을 옮김");
+    assert.match(repo.unreadable.reason, /JSON 형식이 아닙니다/);
+    assert.equal(JSON.parse(store.getItem(BROKEN_KEY)).text, "{깨진 저장본");
+    st.rooms.push(createRoom({ presetKey: "blog" }));
+    assert.ok(repo.save(st), "새로 저장은 됨");
+    assert.equal(repo.readUnreadable().text, "{깨진 저장본", "새로 저장해도 원본은 남음");
+    repo.clearUnreadable();
+    assert.equal(repo.readUnreadable(), null);
+  });
+
+  await test("원본을 옮길 공간도 없으면 저장을 멈춰 원본을 지킨다", () => {
+    const store = memoryStorage();
+    store.setItem(STORAGE_KEY, "[]깨짐");
+    const setItem = store.setItem;
+    store.setItem = (k, v) => {
+      if (k === BROKEN_KEY) throw new Error("QuotaExceededError");
+      return setItem(k, v);
+    };
+    const repo = createLocalRepository(store, memoryStorage());
+    const st = repo.load();
+    assert.equal(repo.unreadable.kept, false);
+    assert.ok(repo.saveBlocked);
+    assert.equal(repo.save(st), false);
+    assert.equal(store.getItem(STORAGE_KEY), "[]깨짐", "원본 그대로");
+    assert.equal(repo.readUnreadable().text, "[]깨짐", "내려받기용으로 메모리에 있음");
+    repo.clearUnreadable();
+    assert.ok(repo.save(st), "원본을 지우면(내려받은 뒤) 다시 저장");
+  });
+
+  await test("새 버전 앱이 만든 저장본은 원본을 남기고 읽을 수 있는 만큼 읽는다", () => {
+    const store = memoryStorage();
+    const r = createRoom({ presetKey: "blog" });
+    store.setItem(STORAGE_KEY, JSON.stringify({ schemaVersion: 99, rooms: [r], settings: {} }));
+    const repo = createLocalRepository(store, memoryStorage());
+    const st = repo.load();
+    assert.equal(st.rooms.length, 1);
+    assert.match(repo.unreadable.reason, /더 새 큐룸/);
+    assert.match(store.getItem(BROKEN_KEY), /"schemaVersion\\":99/);
+    assert.equal(repo.lastLoadOk, false, "다른 탭 합치기에서는 이 결과를 쓰지 않음");
   });
 
   const passed = results.filter((r) => r.type === "pass").length;
